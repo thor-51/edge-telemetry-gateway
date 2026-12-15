@@ -7,6 +7,11 @@
 // out of its own cache, while a nearly empty ring makes producer and consumer
 // touch the same cache lines for every item.
 //
+// The "backoff" variant tests that directly: when the consumer gets a small
+// batch it waits 2 us before polling again, like the gateway's sender does
+// (it sleeps when its batch is not full). That lets the ring fill up
+// between polls, so producer and consumer stop trading cache lines.
+//
 //   bench_ring [items_per_run] [runs]
 //
 // When a side finds the ring full/empty it spins briefly with a CPU pause
@@ -67,13 +72,25 @@ void prefer_fast_cores() noexcept {
 #endif
 }
 
+enum class Mode { Single, Bulk, BulkBackoff };
+
+// Busy-wait for `ns` nanoseconds. Spinning on the clock keeps the timing
+// precise at microsecond scale, where sleep() would oversleep badly.
+inline void spin_for_ns(std::int64_t ns) noexcept {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds(ns);
+    while (std::chrono::steady_clock::now() < until) cpu_relax();
+}
+
+constexpr std::size_t kSmallBatch = 32;
+constexpr std::int64_t kBackoffNs = 2000;
+
 struct RunResult {
     double mitems_per_s = 0;
     double avg_fill = 0;  // fraction of capacity, sampled by the consumer
 };
 
 template <typename Ring>
-RunResult run_once(std::uint64_t n, bool bulk) {
+RunResult run_once(std::uint64_t n, Mode mode) {
     auto ring = std::make_unique<Ring>();
     const auto t0 = std::chrono::steady_clock::now();
     std::thread producer([&] {
@@ -97,12 +114,13 @@ RunResult run_once(std::uint64_t n, bool bulk) {
             ++fill_samples;
             next_sample = got + 4096;
         }
-        if (bulk) {
+        if (mode != Mode::Single) {
             const std::size_t k = ring->pop_bulk(buf, 64);
-            if (k == 0) { w.wait(); continue; }
+            if (k == 0 && mode == Mode::Bulk) { w.wait(); continue; }
             w.reset();
             for (std::size_t j = 0; j < k; ++j) checksum += buf[j].timestamp_us;
             got += k;
+            if (mode == Mode::BulkBackoff && k < kSmallBatch && got < n) spin_for_ns(kBackoffNs);
         } else {
             Reading r;
             if (!ring->try_pop(r)) { w.wait(); continue; }
@@ -126,12 +144,12 @@ RunResult run_once(std::uint64_t n, bool bulk) {
 }
 
 template <typename Ring>
-void report(const char* name, int runs, std::uint64_t n, bool bulk) {
+void report(const char* name, int runs, std::uint64_t n, Mode mode) {
     std::vector<double> rates;
     double fill = 0;
-    run_once<Ring>(n / 10, bulk);  // warm-up: page in the ring, wake the cores
+    run_once<Ring>(n / 10, mode);  // warm-up: page in the ring, wake the cores
     for (int i = 0; i < runs; ++i) {
-        const RunResult r = run_once<Ring>(n, bulk);
+        const RunResult r = run_once<Ring>(n, mode);
         rates.push_back(r.mitems_per_s);
         fill += r.avg_fill;
     }
@@ -150,9 +168,13 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(n), runs, kCap, sizeof(Reading),
                 std::thread::hardware_concurrency());
     std::printf("%-28s %10s %10s %10s %10s\n", "variant (Mitems/s)", "median", "min", "max", "avg fill");
-    report<etg::SpscRingBuffer<Reading, kCap>>("spsc lock-free, single pop", runs, n, false);
-    report<etg::SpscRingBuffer<Reading, kCap>>("spsc lock-free, bulk pop", runs, n, true);
-    report<etg::MutexRingBuffer<Reading, kCap>>("mutex, single pop", runs, n, false);
-    report<etg::MutexRingBuffer<Reading, kCap>>("mutex, bulk pop", runs, n, true);
+    using Spsc = etg::SpscRingBuffer<Reading, kCap>;
+    using Mutex = etg::MutexRingBuffer<Reading, kCap>;
+    report<Spsc>("spsc lock-free, single pop", runs, n, Mode::Single);
+    report<Spsc>("spsc lock-free, bulk pop", runs, n, Mode::Bulk);
+    report<Spsc>("spsc lock-free, bulk+backoff", runs, n, Mode::BulkBackoff);
+    report<Mutex>("mutex, single pop", runs, n, Mode::Single);
+    report<Mutex>("mutex, bulk pop", runs, n, Mode::Bulk);
+    report<Mutex>("mutex, bulk+backoff", runs, n, Mode::BulkBackoff);
     return 0;
 }
