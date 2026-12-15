@@ -1,0 +1,126 @@
+// The edge gateway: a producer thread samples sensors into a lock-free ring
+// buffer, and a sender thread drains it, batches readings into frames and
+// ships them to the collector.
+//
+//   [SensorBank] -> producer thread -> SpscRingBuffer -> sender thread -> Transport -> network
+//
+// Backpressure: if the link is slow or down, the sender stops draining, the
+// ring fills, and the producer applies the overflow policy (drop newest, or
+// block). Nothing on this path allocates after start().
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <thread>
+
+#include "etg/protocol.hpp"
+#include "etg/ring_buffer.hpp"
+#include "etg/transport.hpp"
+
+namespace etg {
+
+inline constexpr std::size_t kRingCapacity = 8192;  // readings (16 B each -> 128 KiB)
+
+enum class OverflowPolicy {
+    DropNewest,  // never stall sampling; count what was lost
+    Block,       // wait for space; sampling slows to the link's pace
+};
+
+struct GatewayConfig {
+    Proto proto = Proto::Tcp;
+    std::string host = "127.0.0.1";
+    std::uint16_t port = 9000;
+    std::uint16_t device_id = 1;
+    std::uint16_t session_id = 0;      // 0 = pick a random one
+    std::uint32_t rate_hz = 1000;      // total readings/s across sensors; 0 = as fast as possible
+    std::uint32_t num_sensors = 4;
+    std::uint64_t max_readings = 0;    // stop producing after this many; 0 = unlimited
+    std::size_t batch_size = proto::kMaxRecords;  // records per frame, 1..64
+    std::uint32_t flush_us = 2000;     // send a partial frame after this long
+    std::uint32_t heartbeat_ms = 1000; // idle heartbeat interval; 0 = off
+    OverflowPolicy overflow = OverflowPolicy::DropNewest;
+    std::uint32_t backoff_initial_ms = 100;
+    std::uint32_t backoff_max_ms = 5000;
+    int connect_timeout_ms = 1000;
+    int send_timeout_ms = 2000;
+    // Fault injection (for tests and demos).
+    double inject_drop_rate = 0.0;     // fraction of frames silently not sent
+    double inject_corrupt_rate = 0.0;  // fraction of frames with one bit flipped
+    std::uint64_t seed = 0;            // 0 = derive from device_id
+};
+
+struct GatewayStats {
+    std::uint64_t produced = 0;
+    std::uint64_t dropped_overflow = 0;
+    std::uint64_t frames_sent = 0;
+    std::uint64_t records_sent = 0;
+    std::uint64_t bytes_sent = 0;
+    std::uint64_t heartbeats_sent = 0;
+    std::uint64_t send_errors = 0;
+    std::uint64_t connects = 0;
+    std::uint64_t reconnects = 0;
+    std::uint64_t injected_drops = 0;
+    std::uint64_t injected_drop_records = 0;
+    std::uint64_t injected_corruptions = 0;
+    std::uint64_t injected_corrupt_records = 0;
+    std::size_t ring_high_water = 0;
+};
+
+class Gateway {
+public:
+    explicit Gateway(GatewayConfig cfg);
+    ~Gateway();
+    Gateway(const Gateway&) = delete;
+    Gateway& operator=(const Gateway&) = delete;
+
+    void start();
+    // Stops sampling, gives the sender up to drain_timeout_ms to flush what is
+    // buffered, then stops it and joins both threads. Idempotent.
+    void stop(std::uint32_t drain_timeout_ms = 1000);
+
+    // True once the producer has hit max_readings and the sender has flushed
+    // everything it could.
+    bool finished() const noexcept { return sender_done_.load(std::memory_order_acquire); }
+
+    GatewayStats stats() const noexcept;
+    const GatewayConfig& config() const noexcept { return cfg_; }
+
+private:
+    void producer_loop();
+    void sender_loop();
+    bool sleep_unless_stopped(std::uint32_t ms) const;
+
+    GatewayConfig cfg_;
+    SpscRingBuffer<proto::Reading, kRingCapacity> ring_;
+
+    std::atomic<bool> stop_producing_{false};
+    std::atomic<bool> hard_stop_{false};
+    std::atomic<bool> producer_done_{false};
+    std::atomic<bool> sender_done_{false};
+    bool started_ = false;
+    bool stopped_ = false;
+
+    // Each counter has a single writer thread; relaxed is enough because
+    // readers only want an approximate snapshot.
+    std::atomic<std::uint64_t> produced_{0}, dropped_overflow_{0};
+    std::atomic<std::uint64_t> frames_sent_{0}, records_sent_{0}, bytes_sent_{0}, heartbeats_sent_{0};
+    std::atomic<std::uint64_t> send_errors_{0}, connects_{0}, reconnects_{0};
+    std::atomic<std::uint64_t> injected_drops_{0}, injected_drop_records_{0};
+    std::atomic<std::uint64_t> injected_corruptions_{0}, injected_corrupt_records_{0};
+    std::atomic<std::size_t> ring_high_water_{0};
+
+    std::thread producer_;
+    std::thread sender_;
+};
+
+// Peak resident set size of this process in KiB (VmHWM on Linux,
+// getrusage elsewhere). Includes shared libraries mapped into the process.
+std::uint64_t max_rss_kib() noexcept;
+
+// Current anonymous resident memory in KiB (heap, stacks, globals; excludes
+// shared library pages). Linux only; returns 0 elsewhere.
+std::uint64_t anon_rss_kib() noexcept;
+
+}  // namespace etg

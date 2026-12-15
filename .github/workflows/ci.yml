@@ -1,0 +1,114 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    name: build + test (${{ matrix.compiler }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libgtest-dev
+      - name: Configure
+        run: |
+          if [ "${{ matrix.compiler }}" = clang ]; then export CXX=clang++; else export CXX=g++; fi
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DETG_WERROR=ON
+      - name: Build
+        run: cmake --build build
+      - name: Unit + integration tests
+        run: ctest --test-dir build --output-on-failure -j2
+      - name: Interop test (C++ gateway -> Python collector)
+        run: scripts/interop_test.sh build
+
+  sanitizers:
+    name: sanitizer (${{ matrix.sanitizer }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [address, thread]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libgtest-dev
+      - name: Lower ASLR entropy for TSan
+        # Ubuntu 24.04 runners use 32 bits of mmap randomisation, which older
+        # TSan runtimes cannot map around ("unexpected memory mapping").
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+          -DETG_SANITIZER=${{ matrix.sanitizer }} -DETG_WERROR=ON -DETG_BUILD_BENCH=OFF
+      - name: Build
+        run: cmake --build build
+      - name: Tests (x3, to shake out flaky races)
+        env:
+          TSAN_OPTIONS: halt_on_error=1 second_deadlock_stack=1
+          UBSAN_OPTIONS: print_stacktrace=1
+        run: |
+          for i in 1 2 3; do
+            ctest --test-dir build --output-on-failure -j2
+          done
+
+  valgrind:
+    name: valgrind memcheck
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libgtest-dev valgrind
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DETG_BUILD_BENCH=OFF
+          cmake --build build
+      - name: Memcheck
+        run: valgrind --error-exitcode=1 --leak-check=full --errors-for-leak-kinds=definite ./build/etg_tests
+
+  arm64-qemu:
+    name: aarch64 cross-build + tests under QEMU
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cross toolchain and QEMU
+        run: sudo apt-get update && sudo apt-get install -y ninja-build g++-aarch64-linux-gnu qemu-user
+      - name: Configure
+        run: >
+          cmake -S . -B build-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_TOOLCHAIN_FILE=cmake/aarch64-linux-gnu.cmake -DETG_WERROR=ON
+      - name: Build
+        run: cmake --build build-arm64
+      - name: Check binary architecture
+        run: file build-arm64/etg-gateway | tee /dev/stderr | grep -q "ARM aarch64"
+      - name: Tests under qemu-aarch64
+        run: ctest --test-dir build-arm64 --output-on-failure -j2
+
+  benchmark:
+    name: benchmark (informational)
+    runs-on: ubuntu-24.04
+    needs: build-test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DETG_BUILD_TESTS=OFF
+          cmake --build build
+      - name: Run
+        run: python3 bench/run_bench.py --build build --duration 3 | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-results
+          path: bench/results.json

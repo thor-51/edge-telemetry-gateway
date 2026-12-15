@@ -1,0 +1,101 @@
+// Cloud-side collector: accepts frames over TCP (many gateways at once) or
+// UDP, validates them, de-duplicates by (device, session, seq), detects
+// gaps, and records end-to-end latency.
+//
+// This side is "server" code, so it uses the heap freely (per-client
+// decoders, a per-device map); the embedded constraints apply to the gateway.
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "etg/protocol.hpp"
+#include "etg/transport.hpp"
+
+namespace etg {
+
+struct CollectorConfig {
+    Proto proto = Proto::Tcp;
+    std::string bind = "127.0.0.1";
+    std::uint16_t port = 9000;  // 0 = pick an ephemeral port (tests)
+};
+
+struct LatencySummary {
+    std::uint64_t count = 0;
+    double mean_us = 0;
+    std::uint64_t p50_us = 0, p90_us = 0, p99_us = 0, p999_us = 0, max_us = 0;
+    std::uint64_t over_range = 0;  // samples above the histogram range
+};
+
+struct CollectorStats {
+    std::uint64_t connections = 0;
+    std::uint64_t bytes_received = 0;
+    std::uint64_t frames_ok = 0;
+    std::uint64_t records = 0;
+    std::uint64_t heartbeats = 0;
+    std::uint64_t crc_errors = 0;
+    std::uint64_t header_errors = 0;
+    std::uint64_t bytes_skipped = 0;
+    std::uint64_t duplicate_frames = 0;
+    std::uint64_t missing_frames = 0;  // seq gaps
+    std::uint64_t first_record_us = 0;
+    std::uint64_t last_record_us = 0;
+    LatencySummary latency;
+};
+
+// Fixed 1 us buckets up to 100 ms; enough resolution for loopback and LAN.
+class LatencyHistogram {
+public:
+    static constexpr std::uint64_t kRangeUs = 100000;
+    LatencyHistogram() : buckets_(kRangeUs, 0) {}
+    void record(std::uint64_t us) noexcept;
+    LatencySummary summary() const;
+
+private:
+    std::vector<std::uint64_t> buckets_;
+    std::uint64_t count_ = 0, sum_ = 0, max_ = 0, over_ = 0;
+};
+
+class Collector {
+public:
+    explicit Collector(CollectorConfig cfg);
+    Collector(const Collector&) = delete;
+    Collector& operator=(const Collector&) = delete;
+
+    // Binds the socket. Returns false and fills err on failure.
+    bool open(std::string* err = nullptr);
+    std::uint16_t port() const noexcept { return bound_port_; }
+
+    // Serves until `stop` is set, `expect_records` records have arrived
+    // (if non-zero) or `max_duration_ms` has passed (if non-zero).
+    void run(const std::atomic<bool>& stop, std::uint64_t expect_records = 0,
+             std::uint64_t max_duration_ms = 0);
+
+    // Thread-safe snapshot.
+    CollectorStats stats() const;
+
+private:
+    struct SeqState {
+        std::uint32_t expected = 0;
+    };
+
+    void run_tcp(const std::atomic<bool>& stop, std::uint64_t expect, std::uint64_t deadline_us);
+    void run_udp(const std::atomic<bool>& stop, std::uint64_t expect, std::uint64_t deadline_us);
+    void on_frame(const proto::DecodedFrame& f, std::uint64_t now);
+    bool done(const std::atomic<bool>& stop, std::uint64_t expect, std::uint64_t deadline_us) const;
+
+    CollectorConfig cfg_;
+    Socket sock_;
+    std::uint16_t bound_port_ = 0;
+
+    mutable std::mutex mu_;
+    CollectorStats stats_;
+    LatencyHistogram latency_;
+    std::unordered_map<std::uint32_t, SeqState> seq_;  // key = device_id << 16 | session_id
+};
+
+}  // namespace etg

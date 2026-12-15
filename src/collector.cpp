@@ -1,0 +1,248 @@
+#include "etg/collector.hpp"
+
+#include <arpa/inet.h>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <array>
+#include <memory>
+#include <utility>
+
+#include "etg/clock.hpp"
+
+namespace etg {
+
+void LatencyHistogram::record(std::uint64_t us) noexcept {
+    ++count_;
+    sum_ += us;
+    if (us > max_) max_ = us;
+    if (us >= kRangeUs) {
+        ++over_;
+        return;
+    }
+    ++buckets_[us];
+}
+
+LatencySummary LatencyHistogram::summary() const {
+    LatencySummary s;
+    s.count = count_;
+    s.max_us = max_;
+    s.over_range = over_;
+    if (count_ == 0) return s;
+    s.mean_us = static_cast<double>(sum_) / static_cast<double>(count_);
+
+    auto percentile = [&](double q) -> std::uint64_t {
+        const auto target = static_cast<std::uint64_t>(q * static_cast<double>(count_ - 1)) + 1;
+        std::uint64_t seen = 0;
+        for (std::uint64_t us = 0; us < kRangeUs; ++us) {
+            seen += buckets_[us];
+            if (seen >= target) return us;
+        }
+        return kRangeUs;  // in the overflow region
+    };
+    s.p50_us = percentile(0.50);
+    s.p90_us = percentile(0.90);
+    s.p99_us = percentile(0.99);
+    s.p999_us = percentile(0.999);
+    return s;
+}
+
+Collector::Collector(CollectorConfig cfg) : cfg_(std::move(cfg)) {}
+
+bool Collector::open(std::string* err) {
+    auto fail = [&](const char* what) {
+        if (err) *err = std::string(what) + ": " + std::strerror(errno);
+        sock_.reset();
+        return false;
+    };
+
+    sock_.reset(::socket(AF_INET, cfg_.proto == Proto::Tcp ? SOCK_STREAM : SOCK_DGRAM, 0));
+    if (!sock_.valid()) return fail("socket");
+
+    int one = 1;
+    ::setsockopt(sock_.get(), SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (cfg_.proto == Proto::Udp) {
+        // Bursty senders can outrun the default receive buffer.
+        int rcvbuf = 8 * 1024 * 1024;
+        ::setsockopt(sock_.get(), SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
+    }
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(cfg_.port);
+    if (::inet_pton(AF_INET, cfg_.bind.c_str(), &addr.sin_addr) != 1) {
+        errno = EINVAL;
+        return fail("bind address");
+    }
+    if (::bind(sock_.get(), reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) return fail("bind");
+    if (cfg_.proto == Proto::Tcp && ::listen(sock_.get(), 16) != 0) return fail("listen");
+
+    socklen_t len = sizeof addr;
+    ::getsockname(sock_.get(), reinterpret_cast<sockaddr*>(&addr), &len);
+    bound_port_ = ntohs(addr.sin_port);
+    return true;
+}
+
+CollectorStats Collector::stats() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    CollectorStats s = stats_;
+    s.latency = latency_.summary();
+    return s;
+}
+
+bool Collector::done(const std::atomic<bool>& stop, std::uint64_t expect, std::uint64_t deadline_us) const {
+    if (stop.load(std::memory_order_acquire)) return true;
+    if (deadline_us != 0 && now_us() >= deadline_us) return true;
+    if (expect != 0) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (stats_.records >= expect) return true;
+    }
+    return false;
+}
+
+void Collector::run(const std::atomic<bool>& stop, std::uint64_t expect_records,
+                    std::uint64_t max_duration_ms) {
+    const std::uint64_t deadline = max_duration_ms ? now_us() + max_duration_ms * 1000 : 0;
+    if (cfg_.proto == Proto::Tcp) {
+        run_tcp(stop, expect_records, deadline);
+    } else {
+        run_udp(stop, expect_records, deadline);
+    }
+}
+
+void Collector::on_frame(const proto::DecodedFrame& f, std::uint64_t now) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const std::uint32_t key = (static_cast<std::uint32_t>(f.header.device_id) << 16) | f.header.session_id;
+    auto [it, inserted] = seq_.try_emplace(key);
+    SeqState& st = it->second;
+    const std::uint32_t seq = f.header.seq;
+
+    if (inserted) {
+        // Sessions start at seq 0, so anything earlier was lost.
+        stats_.missing_frames += seq;
+        st.expected = seq + 1;
+    } else if (seq == st.expected) {
+        ++st.expected;
+    } else if (static_cast<std::int32_t>(seq - st.expected) > 0) {
+        stats_.missing_frames += seq - st.expected;
+        st.expected = seq + 1;
+    } else {
+        // Older than expected: a TCP resend after reconnect (or UDP reorder).
+        ++stats_.duplicate_frames;
+        return;
+    }
+
+    if (f.header.type == proto::FrameType::Heartbeat) {
+        ++stats_.heartbeats;
+        return;
+    }
+    ++stats_.frames_ok;
+    stats_.records += f.header.record_count;
+    if (stats_.first_record_us == 0) stats_.first_record_us = now;
+    stats_.last_record_us = now;
+    for (std::size_t i = 0; i < f.header.record_count; ++i) {
+        const std::uint64_t ts = f.records[i].timestamp_us;
+        latency_.record(now >= ts ? now - ts : 0);
+    }
+}
+
+void Collector::run_tcp(const std::atomic<bool>& stop, std::uint64_t expect, std::uint64_t deadline_us) {
+    struct Client {
+        Socket sock;
+        std::unique_ptr<proto::StreamDecoder> decoder;
+        std::uint64_t crc_seen = 0, hdr_seen = 0, skip_seen = 0;
+    };
+    std::vector<Client> clients;
+    std::vector<pollfd> pfds;
+    std::array<std::uint8_t, 64 * 1024> buf{};
+    auto frame = std::make_unique<proto::DecodedFrame>();
+
+    while (!done(stop, expect, deadline_us)) {
+        pfds.clear();
+        pfds.push_back({sock_.get(), POLLIN, 0});
+        for (const auto& c : clients) pfds.push_back({c.sock.get(), POLLIN, 0});
+
+        const int rc = ::poll(pfds.data(), pfds.size(), 50);
+        if (rc <= 0) continue;
+
+        if (pfds[0].revents & POLLIN) {
+            Socket s(::accept(sock_.get(), nullptr, nullptr));
+            if (s.valid()) {
+                clients.push_back({std::move(s), std::make_unique<proto::StreamDecoder>()});
+                std::lock_guard<std::mutex> lock(mu_);
+                ++stats_.connections;
+            }
+        }
+
+        // pfds[i + 1] corresponds to clients[i] as they were before accept.
+        for (std::size_t i = 0; i + 1 < pfds.size(); ++i) {
+            if (!(pfds[i + 1].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+            Client& c = clients[i];
+            const ssize_t n = ::recv(c.sock.get(), buf.data(), buf.size(), 0);
+            if (n <= 0) {
+                if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+                c.sock.reset();  // peer closed or error; removed below
+                continue;
+            }
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                stats_.bytes_received += static_cast<std::uint64_t>(n);
+            }
+            std::size_t off = 0;
+            while (off < static_cast<std::size_t>(n)) {
+                off += c.decoder->feed(buf.data() + off, static_cast<std::size_t>(n) - off);
+                while (c.decoder->next(*frame) == proto::DecodeStatus::Ok) on_frame(*frame, now_us());
+            }
+            std::lock_guard<std::mutex> lock(mu_);
+            stats_.crc_errors += c.decoder->crc_errors() - c.crc_seen;
+            stats_.header_errors += c.decoder->header_errors() - c.hdr_seen;
+            stats_.bytes_skipped += c.decoder->bytes_skipped() - c.skip_seen;
+            c.crc_seen = c.decoder->crc_errors();
+            c.hdr_seen = c.decoder->header_errors();
+            c.skip_seen = c.decoder->bytes_skipped();
+        }
+
+        for (std::size_t i = 0; i < clients.size();) {
+            if (!clients[i].sock.valid()) {
+                clients.erase(clients.begin() + static_cast<std::ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+        }
+    }
+}
+
+void Collector::run_udp(const std::atomic<bool>& stop, std::uint64_t expect, std::uint64_t deadline_us) {
+    std::array<std::uint8_t, 64 * 1024> buf{};
+    auto frame = std::make_unique<proto::DecodedFrame>();
+
+    while (!done(stop, expect, deadline_us)) {
+        pollfd pfd{sock_.get(), POLLIN, 0};
+        if (::poll(&pfd, 1, 50) <= 0) continue;
+
+        // Drain everything queued before polling again.
+        for (int i = 0; i < 1024; ++i) {
+            const ssize_t n = ::recv(sock_.get(), buf.data(), buf.size(), MSG_DONTWAIT);
+            if (n <= 0) break;
+            const auto len = static_cast<std::size_t>(n);
+            const proto::DecodeStatus st = proto::decode_frame(buf.data(), len, *frame);
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                stats_.bytes_received += len;
+                if (st == proto::DecodeStatus::BadCrc) {
+                    ++stats_.crc_errors;
+                } else if (st != proto::DecodeStatus::Ok || frame->frame_size != len) {
+                    ++stats_.header_errors;  // truncated, oversized or malformed datagram
+                }
+            }
+            if (st == proto::DecodeStatus::Ok && frame->frame_size == len) on_frame(*frame, now_us());
+        }
+    }
+}
+
+}  // namespace etg

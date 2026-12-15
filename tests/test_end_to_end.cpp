@@ -1,0 +1,284 @@
+// Integration tests: a real Gateway and a real Collector talking over
+// loopback sockets, including fault injection, reconnects and backpressure.
+#include <gtest/gtest.h>
+
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <memory>
+#include <stdexcept>
+#include <thread>
+
+#include "etg/collector.hpp"
+#include "etg/gateway.hpp"
+
+namespace {
+
+using namespace std::chrono_literals;
+
+bool wait_until(const std::function<bool()>& pred, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pred()) return true;
+        std::this_thread::sleep_for(5ms);
+    }
+    return pred();
+}
+
+// A collector serving on its own thread for the lifetime of the object.
+class RunningCollector {
+public:
+    explicit RunningCollector(etg::Proto proto, std::uint16_t port = 0)
+        : collector_(etg::CollectorConfig{proto, "127.0.0.1", port}) {
+        std::string err;
+        if (!collector_.open(&err)) throw std::runtime_error("collector open: " + err);
+        thread_ = std::thread([this] { collector_.run(stop_); });
+    }
+    ~RunningCollector() { shutdown(); }
+
+    void shutdown() {
+        stop_ = true;
+        if (thread_.joinable()) thread_.join();
+    }
+    std::uint16_t port() const { return collector_.port(); }
+    etg::CollectorStats stats() const { return collector_.stats(); }
+    bool wait_records(std::uint64_t n, std::chrono::milliseconds timeout = 15000ms) const {
+        return wait_until([&] { return stats().records >= n; }, timeout);
+    }
+
+private:
+    etg::Collector collector_;
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+};
+
+etg::GatewayConfig base_config(etg::Proto proto, std::uint16_t port) {
+    etg::GatewayConfig c;
+    c.proto = proto;
+    c.host = "127.0.0.1";
+    c.port = port;
+    c.device_id = 3;
+    c.heartbeat_ms = 0;  // keep frame counts exact
+    c.backoff_initial_ms = 20;
+    c.backoff_max_ms = 200;
+    return c;
+}
+
+std::uint16_t unused_port() {
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr);
+    socklen_t len = sizeof addr;
+    ::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len);
+    ::close(fd);
+    return ntohs(addr.sin_port);
+}
+
+void run_to_completion(etg::Gateway& gw) {
+    gw.start();
+    ASSERT_TRUE(wait_until([&] { return gw.finished(); }, 20000ms)) << "gateway did not finish";
+    gw.stop();
+}
+
+TEST(EndToEnd, TcpDeliversEveryRecordExactlyOnce) {
+    RunningCollector col(etg::Proto::Tcp);
+    auto cfg = base_config(etg::Proto::Tcp, col.port());
+    cfg.rate_hz = 0;  // as fast as possible
+    cfg.max_readings = 50000;
+    cfg.overflow = etg::OverflowPolicy::Block;
+    auto gw = std::make_unique<etg::Gateway>(cfg);
+    run_to_completion(*gw);
+
+    ASSERT_TRUE(col.wait_records(50000));
+    const auto c = col.stats();
+    const auto g = gw->stats();
+    EXPECT_EQ(g.produced, 50000u);
+    EXPECT_EQ(g.dropped_overflow, 0u);
+    EXPECT_EQ(g.records_sent, 50000u);
+    EXPECT_EQ(c.records, 50000u);
+    EXPECT_EQ(c.frames_ok, g.frames_sent);
+    EXPECT_EQ(c.missing_frames, 0u);
+    EXPECT_EQ(c.duplicate_frames, 0u);
+    EXPECT_EQ(c.crc_errors, 0u);
+    EXPECT_EQ(c.header_errors, 0u);
+    EXPECT_EQ(c.latency.count, 50000u);
+}
+
+TEST(EndToEnd, UdpDeliversAllRecordsWithoutFaults) {
+    RunningCollector col(etg::Proto::Udp);
+    auto cfg = base_config(etg::Proto::Udp, col.port());
+    cfg.rate_hz = 20000;
+    cfg.max_readings = 10000;
+    cfg.overflow = etg::OverflowPolicy::Block;
+    auto gw = std::make_unique<etg::Gateway>(cfg);
+    run_to_completion(*gw);
+
+    ASSERT_TRUE(col.wait_records(10000));
+    EXPECT_EQ(col.stats().missing_frames, 0u);
+}
+
+TEST(EndToEnd, UdpInjectedDropsShowUpAsSequenceGaps) {
+    RunningCollector col(etg::Proto::Udp);
+    auto cfg = base_config(etg::Proto::Udp, col.port());
+    cfg.rate_hz = 20000;
+    cfg.max_readings = 10000;
+    cfg.batch_size = 16;
+    cfg.inject_drop_rate = 0.10;
+    cfg.overflow = etg::OverflowPolicy::Block;
+    auto gw = std::make_unique<etg::Gateway>(cfg);
+    run_to_completion(*gw);
+
+    const auto g = gw->stats();
+    ASSERT_GT(g.injected_drops, 0u);
+    const std::uint64_t expected = g.produced - g.injected_drop_records;
+    ASSERT_TRUE(col.wait_records(expected));
+    std::this_thread::sleep_for(50ms);  // nothing extra should arrive
+    const auto c = col.stats();
+    EXPECT_EQ(c.records, expected);
+    // A dropped frame at the very end of the stream is invisible to the
+    // collector (no later seq reveals it), hence <=.
+    EXPECT_LE(c.missing_frames, g.injected_drops);
+    EXPECT_GE(c.missing_frames + 1, g.injected_drops);
+}
+
+TEST(EndToEnd, UdpCorruptFramesAreRejectedByCrc) {
+    RunningCollector col(etg::Proto::Udp);
+    auto cfg = base_config(etg::Proto::Udp, col.port());
+    cfg.rate_hz = 20000;
+    cfg.max_readings = 10000;
+    cfg.batch_size = 16;
+    cfg.inject_corrupt_rate = 0.10;
+    cfg.overflow = etg::OverflowPolicy::Block;
+    auto gw = std::make_unique<etg::Gateway>(cfg);
+    run_to_completion(*gw);
+
+    const auto g = gw->stats();
+    ASSERT_GT(g.injected_corruptions, 0u);
+    const std::uint64_t expected = g.produced - g.injected_corrupt_records;
+    ASSERT_TRUE(col.wait_records(expected));
+    ASSERT_TRUE(wait_until([&] { return col.stats().crc_errors >= g.injected_corruptions; }, 2000ms));
+    const auto c = col.stats();
+    EXPECT_EQ(c.crc_errors, g.injected_corruptions);
+    EXPECT_EQ(c.records, expected);
+}
+
+TEST(EndToEnd, TcpStreamResyncsAfterCorruptFrames) {
+    RunningCollector col(etg::Proto::Tcp);
+    auto cfg = base_config(etg::Proto::Tcp, col.port());
+    cfg.rate_hz = 0;
+    cfg.max_readings = 20000;
+    cfg.batch_size = 32;
+    cfg.inject_corrupt_rate = 0.05;
+    cfg.overflow = etg::OverflowPolicy::Block;
+    auto gw = std::make_unique<etg::Gateway>(cfg);
+    run_to_completion(*gw);
+
+    const auto g = gw->stats();
+    ASSERT_GT(g.injected_corruptions, 0u);
+    const std::uint64_t expected = g.produced - g.injected_corrupt_records;
+    ASSERT_TRUE(col.wait_records(expected));
+    std::this_thread::sleep_for(50ms);
+    const auto c = col.stats();
+    EXPECT_EQ(c.records, expected);  // every good frame after a bad one is recovered
+    EXPECT_GE(c.crc_errors, g.injected_corruptions);
+    EXPECT_LE(c.missing_frames, g.injected_corruptions);
+}
+
+TEST(EndToEnd, TcpReconnectsWhenCollectorComesUpLate) {
+    const std::uint16_t port = unused_port();
+    auto cfg = base_config(etg::Proto::Tcp, port);
+    cfg.rate_hz = 10000;
+    cfg.max_readings = 5000;
+    cfg.overflow = etg::OverflowPolicy::Block;
+    auto gw = std::make_unique<etg::Gateway>(cfg);
+    gw->start();
+
+    std::this_thread::sleep_for(300ms);  // gateway is retrying with backoff
+    EXPECT_EQ(gw->stats().connects, 0u);
+    EXPECT_EQ(gw->stats().frames_sent, 0u);
+
+    RunningCollector col(etg::Proto::Tcp, port);
+    ASSERT_TRUE(col.wait_records(5000));
+    ASSERT_TRUE(wait_until([&] { return gw->finished(); }, 5000ms));
+    gw->stop();
+    const auto c = col.stats();
+    EXPECT_EQ(c.records, 5000u);
+    EXPECT_EQ(c.missing_frames, 0u);
+    EXPECT_EQ(gw->stats().connects, 1u);
+}
+
+TEST(EndToEnd, TcpRecoversWhenCollectorRestartsMidStream) {
+    auto first = std::make_unique<RunningCollector>(etg::Proto::Tcp);
+    const std::uint16_t port = first->port();
+    auto cfg = base_config(etg::Proto::Tcp, port);
+    cfg.rate_hz = 20000;
+    cfg.max_readings = 30000;  // ~1.5 s
+    cfg.overflow = etg::OverflowPolicy::Block;
+    auto gw = std::make_unique<etg::Gateway>(cfg);
+    gw->start();
+
+    ASSERT_TRUE(first->wait_records(2000));
+    first->shutdown();  // closes the listener and the live connection
+    const auto a = first->stats();
+    first.reset();
+    std::this_thread::sleep_for(150ms);
+
+    RunningCollector second(etg::Proto::Tcp, port);
+    ASSERT_TRUE(wait_until([&] { return gw->finished(); }, 10000ms));
+    gw->stop();
+    std::this_thread::sleep_for(100ms);
+    const auto b = second.stats();
+    const auto g = gw->stats();
+
+    EXPECT_GE(g.reconnects, 1u);
+    EXPECT_GT(b.records, 0u);
+    // Plain TCP has no application-level acks: frames sitting in the kernel
+    // send buffer when the peer died are lost. The collector sees exactly how
+    // many through the sequence gap, which is what this checks.
+    EXPECT_LE(a.records + b.records, g.produced);
+    // The second collector sees this session for the first time, so its gap
+    // count covers what the first collector got plus what was lost in between.
+    EXPECT_GE(b.missing_frames, a.frames_ok);
+    const std::uint64_t lost_frames = b.missing_frames >= a.frames_ok ? b.missing_frames - a.frames_ok : 0;
+    RecordProperty("frames_lost_in_restart", std::to_string(lost_frames));
+    EXPECT_EQ(b.crc_errors, 0u);
+}
+
+TEST(EndToEnd, BackpressureDropsNewestWhenLinkIsDown) {
+    auto cfg = base_config(etg::Proto::Tcp, unused_port());
+    cfg.rate_hz = 0;
+    cfg.overflow = etg::OverflowPolicy::DropNewest;
+    auto gw = std::make_unique<etg::Gateway>(cfg);
+    gw->start();
+    ASSERT_TRUE(wait_until([&] { return gw->stats().dropped_overflow > 0; }, 5000ms));
+    gw->stop(0);
+    const auto g = gw->stats();
+    EXPECT_EQ(g.frames_sent, 0u);
+    EXPECT_GT(g.dropped_overflow, 0u);
+    // Everything not dropped is still waiting in the ring (or the sender's
+    // pending batch) for the link to come back.
+    EXPECT_LE(g.produced - g.dropped_overflow, etg::kRingCapacity + etg::proto::kMaxRecords);
+}
+
+TEST(EndToEnd, BackpressureBlocksProducerWhenLinkIsDown) {
+    auto cfg = base_config(etg::Proto::Tcp, unused_port());
+    cfg.rate_hz = 0;
+    cfg.overflow = etg::OverflowPolicy::Block;
+    auto gw = std::make_unique<etg::Gateway>(cfg);
+    gw->start();
+    std::this_thread::sleep_for(300ms);
+    const auto g = gw->stats();
+    gw->stop(0);
+    EXPECT_EQ(g.dropped_overflow, 0u);
+    // Producer stalls once the ring and the sender's one pending batch are full.
+    EXPECT_LE(g.produced, etg::kRingCapacity + etg::proto::kMaxRecords);
+    EXPECT_GE(g.produced, etg::kRingCapacity);
+}
+
+}  // namespace

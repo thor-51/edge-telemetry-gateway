@@ -1,0 +1,103 @@
+cmake_minimum_required(VERSION 3.16)
+project(edge_telemetry_gateway VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+option(ETG_BUILD_TESTS "Build unit and integration tests" ON)
+option(ETG_BUILD_BENCH "Build benchmarks" ON)
+option(ETG_WERROR "Treat warnings as errors" OFF)
+set(ETG_SANITIZER "" CACHE STRING "Sanitizer: address, thread, undefined, or empty")
+
+# ---- warnings and sanitizers ------------------------------------------------
+add_library(etg_options INTERFACE)
+target_compile_options(etg_options INTERFACE -Wall -Wextra -Wpedantic -Wshadow -Wnon-virtual-dtor
+                                             -Wcast-align -Wunused -Woverloaded-virtual)
+if(ETG_WERROR)
+  target_compile_options(etg_options INTERFACE -Werror)
+endif()
+
+if(ETG_SANITIZER STREQUAL "address")
+  add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all)
+  add_link_options(-fsanitize=address,undefined)
+elseif(ETG_SANITIZER STREQUAL "thread")
+  add_compile_options(-fsanitize=thread -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=thread)
+elseif(ETG_SANITIZER STREQUAL "undefined")
+  add_compile_options(-fsanitize=undefined -fno-omit-frame-pointer -fno-sanitize-recover=all)
+  add_link_options(-fsanitize=undefined)
+elseif(NOT ETG_SANITIZER STREQUAL "")
+  message(FATAL_ERROR "Unknown ETG_SANITIZER '${ETG_SANITIZER}'")
+endif()
+
+find_package(Threads REQUIRED)
+
+# ---- library ----------------------------------------------------------------
+add_library(etg STATIC
+  src/protocol.cpp
+  src/transport.cpp
+  src/gateway.cpp
+  src/collector.cpp)
+target_include_directories(etg PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(etg PUBLIC Threads::Threads PRIVATE etg_options)
+
+# ---- programs ---------------------------------------------------------------
+add_executable(etg-gateway src/gateway_main.cpp)
+target_link_libraries(etg-gateway PRIVATE etg etg_options)
+
+add_executable(etg-collector src/collector_main.cpp)
+target_link_libraries(etg-collector PRIVATE etg etg_options)
+
+# ---- benchmarks -------------------------------------------------------------
+if(ETG_BUILD_BENCH)
+  add_executable(bench_ring bench/bench_ring.cpp)
+  target_link_libraries(bench_ring PRIVATE etg etg_options)
+endif()
+
+# ---- tests ------------------------------------------------------------------
+if(ETG_BUILD_TESTS)
+  enable_testing()
+
+  # Use a system GoogleTest when there is one for this target; otherwise
+  # (e.g. when cross-compiling for aarch64) build it from source.
+  find_package(GTest 1.10 QUIET)
+  if(NOT GTest_FOUND)
+    include(FetchContent)
+    # Pinned to the v1.14.0 commit, so a moved tag cannot change what we build.
+    FetchContent_Declare(googletest
+      GIT_REPOSITORY https://github.com/google/googletest.git
+      GIT_TAG f8d7d77c06936315286eb55f8de22cd23c188571  # v1.14.0
+      GIT_SHALLOW FALSE)
+    set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+    set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
+    FetchContent_MakeAvailable(googletest)
+    if(NOT TARGET GTest::gtest_main)
+      add_library(GTest::gtest_main ALIAS gtest_main)
+    endif()
+  endif()
+  include(GoogleTest)
+
+  add_executable(etg_tests
+    tests/test_ring_buffer.cpp
+    tests/test_crc32.cpp
+    tests/test_protocol.cpp
+    tests/test_transport.cpp
+    tests/test_end_to_end.cpp)
+  target_link_libraries(etg_tests PRIVATE etg etg_options GTest::gtest_main)
+  gtest_discover_tests(etg_tests DISCOVERY_MODE PRE_TEST PROPERTIES TIMEOUT 60)
+
+  # Counts every operator new in the process, so it lives in its own binary.
+  add_executable(etg_no_alloc_tests tests/test_no_alloc.cpp)
+  target_link_libraries(etg_no_alloc_tests PRIVATE etg etg_options GTest::gtest_main)
+  # Replacing global operator new trips ASan's new/free pairing check (its
+  # runtime ships its own operator new), so that one check is off for this
+  # binary only. Every other ASan check stays on.
+  gtest_discover_tests(etg_no_alloc_tests DISCOVERY_MODE PRE_TEST
+    PROPERTIES TIMEOUT 60 ENVIRONMENT "ASAN_OPTIONS=alloc_dealloc_mismatch=0")
+endif()
