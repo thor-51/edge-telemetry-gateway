@@ -2,6 +2,11 @@
 // Moves N 16-byte Readings from one thread to another and reports the median
 // (and min-max spread) of several runs in millions of items per second.
 //
+// It also reports the average ring fill level seen by the consumer. SPSC
+// throughput depends heavily on it: a nearly full ring lets each core work
+// out of its own cache, while a nearly empty ring makes producer and consumer
+// touch the same cache lines for every item.
+//
 //   bench_ring [items_per_run] [runs]
 //
 // When a side finds the ring full/empty it spins briefly with a CPU pause
@@ -62,8 +67,13 @@ void prefer_fast_cores() noexcept {
 #endif
 }
 
+struct RunResult {
+    double mitems_per_s = 0;
+    double avg_fill = 0;  // fraction of capacity, sampled by the consumer
+};
+
 template <typename Ring>
-double run_once(std::uint64_t n, bool bulk) {
+RunResult run_once(std::uint64_t n, bool bulk) {
     auto ring = std::make_unique<Ring>();
     const auto t0 = std::chrono::steady_clock::now();
     std::thread producer([&] {
@@ -77,9 +87,16 @@ double run_once(std::uint64_t n, bool bulk) {
         }
     });
     std::uint64_t got = 0, checksum = 0;
+    std::uint64_t next_sample = 0, fill_sum = 0, fill_samples = 0;
     Reading buf[64];
     Waiter w;
     while (got < n) {
+        if (got >= next_sample) {
+            // Sparse sampling so the measurement barely perturbs the run.
+            fill_sum += ring->size_approx();
+            ++fill_samples;
+            next_sample = got + 4096;
+        }
         if (bulk) {
             const std::size_t k = ring->pop_bulk(buf, 64);
             if (k == 0) { w.wait(); continue; }
@@ -100,16 +117,27 @@ double run_once(std::uint64_t n, bool bulk) {
         std::fprintf(stderr, "checksum mismatch\n");
         std::exit(1);
     }
-    return static_cast<double>(n) / secs / 1e6;
+    RunResult r;
+    r.mitems_per_s = static_cast<double>(n) / secs / 1e6;
+    r.avg_fill = fill_samples ? static_cast<double>(fill_sum) / static_cast<double>(fill_samples) /
+                                    static_cast<double>(Ring::capacity())
+                              : 0.0;
+    return r;
 }
 
 template <typename Ring>
 void report(const char* name, int runs, std::uint64_t n, bool bulk) {
-    std::vector<double> r;
+    std::vector<double> rates;
+    double fill = 0;
     run_once<Ring>(n / 10, bulk);  // warm-up: page in the ring, wake the cores
-    for (int i = 0; i < runs; ++i) r.push_back(run_once<Ring>(n, bulk));
-    std::sort(r.begin(), r.end());
-    std::printf("%-28s %10.1f %10.1f %10.1f\n", name, r[r.size() / 2], r.front(), r.back());
+    for (int i = 0; i < runs; ++i) {
+        const RunResult r = run_once<Ring>(n, bulk);
+        rates.push_back(r.mitems_per_s);
+        fill += r.avg_fill;
+    }
+    std::sort(rates.begin(), rates.end());
+    std::printf("%-28s %10.1f %10.1f %10.1f %9.0f%%\n", name, rates[rates.size() / 2], rates.front(),
+                rates.back(), 100.0 * fill / runs);
 }
 
 }  // namespace
@@ -121,7 +149,7 @@ int main(int argc, char** argv) {
     std::printf("items/run=%llu runs=%d capacity=%zu item=%zuB hw_threads=%u\n",
                 static_cast<unsigned long long>(n), runs, kCap, sizeof(Reading),
                 std::thread::hardware_concurrency());
-    std::printf("%-28s %10s %10s %10s\n", "variant (Mitems/s)", "median", "min", "max");
+    std::printf("%-28s %10s %10s %10s %10s\n", "variant (Mitems/s)", "median", "min", "max", "avg fill");
     report<etg::SpscRingBuffer<Reading, kCap>>("spsc lock-free, single pop", runs, n, false);
     report<etg::SpscRingBuffer<Reading, kCap>>("spsc lock-free, bulk pop", runs, n, true);
     report<etg::MutexRingBuffer<Reading, kCap>>("mutex, single pop", runs, n, false);
