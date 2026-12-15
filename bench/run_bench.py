@@ -51,6 +51,12 @@ def main() -> int:
         "cores": os.cpu_count(),
         "os": f"{platform.system()} {platform.release()}",
     }
+    if platform.system() == "Darwin":
+        try:
+            machine["cpu"] = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"],
+                                            stdout=subprocess.PIPE, text=True).stdout.strip()
+        except OSError:
+            pass
     try:
         for line in open("/proc/cpuinfo"):
             if line.startswith("model name"):
@@ -66,6 +72,7 @@ def main() -> int:
     cases = [
         ("tcp_max", "tcp", ["--rate", "0", "--overflow", "block"]),
         ("udp_max", "udp", ["--rate", "0", "--overflow", "block"]),
+        ("udp_1M", "udp", ["--rate", "1000000", "--overflow", "block"]),
         ("tcp_10k_flush2ms", "tcp", ["--rate", "10000", "--flush-us", "2000"]),
         ("tcp_10k_flush200us", "tcp", ["--rate", "10000", "--flush-us", "200"]),
         ("tcp_100k_flush2ms", "tcp", ["--rate", "100000", "--flush-us", "2000"]),

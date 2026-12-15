@@ -67,9 +67,12 @@ bool Collector::open(std::string* err) {
     int one = 1;
     ::setsockopt(sock_.get(), SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     if (cfg_.proto == Proto::Udp) {
-        // Bursty senders can outrun the default receive buffer.
-        int rcvbuf = 8 * 1024 * 1024;
-        ::setsockopt(sock_.get(), SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
+        // Bursty senders can outrun the default receive buffer. Ask for 8 MiB
+        // and halve until the OS accepts: macOS rejects requests near its
+        // kern.ipc.maxsockbuf limit outright instead of clamping like Linux.
+        for (int rcvbuf = 8 * 1024 * 1024; rcvbuf >= 256 * 1024; rcvbuf /= 2) {
+            if (::setsockopt(sock_.get(), SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf) == 0) break;
+        }
     }
 
     sockaddr_in addr{};
