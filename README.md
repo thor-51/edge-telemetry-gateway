@@ -102,38 +102,56 @@ There are 48 GoogleTest cases in two binaries, plus a cross-language interop scr
 | No allocation | Replaces global `operator new` with a counting version and asserts **zero heap allocations** during ring operations, encode/decode, and 500 ms of the full running pipeline (producer, sender, UDP and collector threads). |
 | Interop | `scripts/interop_test.sh` runs the C++ gateway against the Python collector, written separately from the spec, with and without injected corruption. |
 
-CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on every push: gcc and clang with `-Werror`, ASan+UBSan and TSan (3 runs each to catch flaky races), valgrind memcheck, the aarch64 cross-build with tests under QEMU, and the interop test. It also runs the benchmark and posts the results to the job summary.
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on every push: gcc and clang with `-Werror`, ASan+UBSan and TSan (3 runs each to catch flaky races), valgrind memcheck, the aarch64 cross-build with tests under QEMU, the full suite with and without TSan on **macOS Apple silicon runners** (real ARM hardware), and the interop test. It also runs the benchmark and posts the results to the job summary.
 
 ## Results
 
-Measured with `python3 bench/run_bench.py` on a 2-vCPU cloud VM (Intel Xeon @ 2.30 GHz, Linux 6.18). The collector and gateway share those two cores, so these are lower bounds rather than a tuned setup. Latency runs from the sample timestamp to receipt at the collector, using the shared monotonic clock over loopback.
+Measured with `python3 bench/run_bench.py` on two machines. The raw numbers are in [`bench/results-apple-m4.json`](bench/results-apple-m4.json) and [`bench/results-linux-x86_64.json`](bench/results-linux-x86_64.json).
 
-**Ring buffer**, producer thread to consumer thread, 16-byte items, median of 5 runs of 20M items:
+- **Apple M4**: MacBook Air, 10 cores, macOS 26 (Darwin 25.6). This is real ARM hardware and the cleaner measurement.
+- **Linux x86-64**: a shared cloud VM with 2 vCPUs (Intel Xeon @ 2.30 GHz). Three busy threads compete for two cores, so its numbers are noisy and should be read as lower bounds.
 
-| variant | million items/s |
-|---|---|
-| SPSC lock-free, single pop | 31.5 |
-| SPSC lock-free, bulk pop | 43.9 |
-| mutex, single pop | 8.6 |
-| mutex, bulk pop | 4.3 |
+Latency runs from the sample timestamp to receipt at the collector, using the host's shared monotonic clock over loopback.
 
-**End to end**, 5 s per case:
+### End to end (5 s per case)
 
-| case | records/s delivered | frames lost | CRC errors | latency p50 / p99 / p99.9 | gateway peak RSS / own (anon) memory |
+| case | M4 records/s | M4 latency p50 / p99 | Linux records/s | Linux latency p50 / p99 | frames lost (M4 / Linux) |
 |---|---|---|---|---|---|
-| TCP, unthrottled | 9,907,064 | 0 | 0 | 1074 / 4004 / 4687 µs | 4.2 MiB / 0.37 MiB |
-| UDP, unthrottled | 8,472,026 | 0 | 0 | 1120 / 2469 / 4081 µs | 4.1 MiB / 0.37 MiB |
-| TCP, 10k/s, flush 2 ms | 10,005 | 0 | 0 | 1131 / 2210 / 2240 µs | 4.1 MiB / 0.37 MiB |
-| TCP, 10k/s, flush 200 µs | 10,001 | 0 | 0 | 212 / 373 / 436 µs | 4.0 MiB / 0.37 MiB |
-| TCP, 100k/s, flush 2 ms | 100,016 | 0 | 0 | 400 / 758 / 835 µs | 4.1 MiB / 0.37 MiB |
+| TCP, unthrottled | **15,661,555** | 514 / 949 µs | 8,792,621 | 1144 / 4064 µs | 0 / 0 |
+| UDP, 1M records/s | 1,000,581 | **95 / 176 µs** | 1,000,033 | 122 / 270 µs | 0 / 0 |
+| UDP, unthrottled | 3,462,817 of 14.25M sent | n/a, backlog | 7,912,433 | 1154 / 2098 µs | 837,608 / 0 |
+| TCP, 10k/s, flush 2 ms | 10,009 | 1097 / 2126 µs | 10,006 | 1144 / 2231 µs | 0 / 0 |
+| TCP, 10k/s, flush 200 µs | 10,006 | **197 / 365 µs** | 10,002 | 221 / 432 µs | 0 / 0 |
+| TCP, 100k/s, flush 2 ms | 100,063 | 382 / 706 µs | 100,024 | 425 / 777 µs | 0 / 0 |
+
+No run had a CRC error or an overflow drop. Peak RSS of the gateway process is **1.6 MiB on macOS** and 4.1 MiB on Linux, where 0.37 MiB is the gateway's own anonymous memory and the rest is shared C++ runtime pages. That 0.37 MiB doesn't change between 10k and 8.8M records/s.
 
 What the numbers show:
 
-- **Lock-free versus mutex.** The SPSC ring is 3.7× faster than the mutex ring for single pops and about 10× faster for bulk pops. With a mutex, bulk popping makes things worse: the consumer holds the lock longer, so the producer stalls more.
-- **The flush timer sets latency at low rates.** At 10k readings/s a 64-record batch takes 6.4 ms to fill, so the 2 ms flush timer decides when frames go out. Cutting it to 200 µs drops p50 latency from 1.1 ms to 0.2 ms, at the cost of more, smaller frames. That's the throughput-versus-latency tradeoff an edge device has to pick.
-- **Memory doesn't grow with load.** The gateway's own (anonymous) memory is 0.37 MiB at 10k/s and at 10M/s alike. Most of the 4 MiB peak RSS is shared C++ runtime library pages.
+- **The flush timer sets latency at low rates.** At 10k readings/s a 64-record batch takes 6.4 ms to fill, so the flush timer decides when frames go out. Cutting it from 2 ms to 200 µs drops p50 latency from 1.1 ms to 0.2 ms on both machines, at the cost of more, smaller frames. That's the throughput-versus-latency choice an edge device has to make, and it is one command-line flag here.
+- **UDP has no flow control, and the collector proves it.** On the M4, the unthrottled gateway sends 14.25M records/s, but the single-threaded collector keeps up with only about a quarter of that. The kernel drops the rest when the receive buffer fills. The collector counts every lost frame through sequence gaps (837,608 of them, at 64 records each), which is the point of having sequence numbers. On the 2-vCPU VM the same case loses nothing, because the sender shares cores with the collector and can't outrun it. At a sustainable 1M records/s, UDP loses nothing on either machine and has the lowest latency of any case.
 
-Run `python3 bench/run_bench.py` to reproduce these numbers on your own machine.
+### The ring buffer: polling policy matters more than lock-freedom
+
+`bench_ring` moves 20M 16-byte readings from one thread to another and reports the median of 7 runs, the min–max spread, and the average ring fill level the consumer saw.
+
+| variant | M4 Mitems/s (min–max) | M4 avg fill | Linux Mitems/s (min–max) |
+|---|---|---|---|
+| SPSC lock-free, single pop | 527.4 (361.7–553.4) | 92% | 81.3 (46.4–137.6) |
+| SPSC lock-free, bulk pop | **34.9** (30.8–37.8) | **1%** | 64.1 (46.9–182.3) |
+| SPSC lock-free, bulk pop + 2 µs backoff | **466.2** (450.0–473.1) | 8% | 178.3 (156.5–206.2) |
+| mutex, single pop | 49.7 (49.4–50.4) | 29% | 7.9 (6.4–8.6) |
+| mutex, bulk pop | 55.3 (52.0–56.8) | 19% | 5.5 (4.7–6.9) |
+| mutex, bulk pop + 2 µs backoff | 96.8 (95.0–99.4) | 17% | 6.1 (5.0–7.9) |
+
+On the M4 the same lock-free ring ranges from 35M to 527M items/s, a **15× spread, set by how the consumer polls**:
+
+- **Bulk pop with constant polling is the slow case.** The consumer drains faster than the producer fills, so the ring runs about 1% full. The producer writes a slot and the consumer reads it moments later, so the slot's cache line, plus the head index, move between the two cores for almost every item.
+- **Single pop is fast because the ring stays full.** A slower consumer keeps the ring about 92% full. Each side then works in cache lines the other side isn't touching, and the cached copies of the other side's index mean the shared indices are only read when the ring looks full or empty.
+- **Backing off confirms it.** Same ring, same bulk pop, but the consumer waits 2 µs after any batch smaller than 32 items. The ring fills between polls and throughput goes from 34.9M to 466.2M items/s, **13.4× faster without touching the data structure**. The gateway's sender already works this way: it sleeps when its batch isn't full.
+- **Lock-free still beats the mutex** in every like-for-like case except the pathological bulk-pop polling one: 10.6× for single pop and 4.8× with backoff on the M4. On Linux the mutex ring is 10–30× slower throughout.
+
+The Linux ring numbers swing by up to 4× between runs on the shared VM, so treat them as directional only.
 
 ## Repository layout
 
@@ -142,7 +160,7 @@ include/etg/   ring_buffer.hpp  crc32.hpp  protocol.hpp  sensor.hpp  transport.h
 src/           protocol.cpp  transport.cpp  gateway.cpp  collector.cpp  gateway_main.cpp  collector_main.cpp
 collector/     collector.py               reference collector in Python
 tests/         GoogleTest suites (unit, end-to-end, no-allocation)
-bench/         bench_ring.cpp, run_bench.py, results.json
+bench/         bench_ring.cpp, run_bench.py, results-apple-m4.json, results-linux-x86_64.json
 cmake/         aarch64-linux-gnu.cmake    cross-compilation toolchain
 scripts/       interop_test.sh
 ```
@@ -150,7 +168,7 @@ scripts/       interop_test.sh
 ## Known limitations and next steps
 
 - **TCP alone isn't end-to-end delivery.** If the collector dies, frames already accepted by the kernel's send buffer are lost. The collector *detects* this exactly (as a sequence gap; the restart test measures it), but it can't recover them. The fix is application-level ACKs, with the gateway keeping unacknowledged frames in a fixed-size retransmit window.
-- **QEMU user mode on an x86 host doesn't model ARM's weaker memory ordering**, so the aarch64 run proves the code builds and behaves correctly on ARM, not that the atomics are correct under weak ordering. That argument rests on the acquire/release pairing plus ThreadSanitizer. Running on real ARM hardware (a Raspberry Pi or a Graviton instance) would close the gap.
+- **Weak memory ordering is now tested on real ARM**, not only under QEMU. QEMU user mode on an x86 host doesn't model ARM's weaker memory ordering, so CI also runs the full suite, including the ring buffer's two-thread stress tests and ThreadSanitizer, on Apple silicon runners. The suite also passes natively on an Apple M4. Testing on a Linux ARM board (a Raspberry Pi or a Graviton instance) is still a useful next step.
 - Stretch goals: an MQTT bridge on the collector, TLS for the TCP link, and a `tc netem`-based test with real packet loss and delay.
 
 ## License
