@@ -42,6 +42,7 @@ def main() -> int:
     ap.add_argument("--build", default="build")
     ap.add_argument("--duration", type=float, default=5.0)
     ap.add_argument("--port", type=int, default=19500)
+    ap.add_argument("--out", default="bench/results.json", help="where to write the JSON results")
     args = ap.parse_args()
     build = (ROOT / args.build).resolve()
 
@@ -66,7 +67,7 @@ def main() -> int:
         pass
 
     print("ring buffer microbenchmark ...", file=sys.stderr)
-    ring = subprocess.run([str(build / "bench_ring"), "20000000", "5"], stdout=subprocess.PIPE,
+    ring = subprocess.run([str(build / "bench_ring"), "20000000", "7"], stdout=subprocess.PIPE,
                           text=True, check=True).stdout
 
     cases = [
@@ -83,7 +84,7 @@ def main() -> int:
         g, c = run_pair(build, proto, args.port + i, extra, args.duration)
         results["cases"][name] = {"gateway": g, "collector": c}
 
-    (ROOT / "bench" / "results.json").write_text(json.dumps(results, indent=2) + "\n")
+    (ROOT / args.out).write_text(json.dumps(results, indent=2) + "\n")
 
     print(f"Machine: {machine['cpu']}, {machine['cores']} cores, {machine['os']}\n")
     print("```\n" + ring.strip() + "\n```\n")
