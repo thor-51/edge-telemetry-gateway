@@ -17,6 +17,24 @@
 
 namespace etg {
 
+namespace {
+#if defined(MSG_NOSIGNAL)
+constexpr int kNoSignal = MSG_NOSIGNAL;
+#else
+constexpr int kNoSignal = 0;
+#endif
+
+// A gateway that disconnects must not kill the collector with SIGPIPE.
+void set_nosigpipe(int fd) {
+#if defined(SO_NOSIGPIPE)
+    int one = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#else
+    (void)fd;
+#endif
+}
+}  // namespace
+
 void LatencyHistogram::record(std::uint64_t us) noexcept {
     ++count_;
     sum_ += us;
@@ -118,7 +136,7 @@ void Collector::run(const std::atomic<bool>& stop, std::uint64_t expect_records,
     }
 }
 
-void Collector::on_frame(const proto::DecodedFrame& f, std::uint64_t now) {
+std::uint32_t Collector::on_frame(const proto::DecodedFrame& f, std::uint64_t now) {
     std::lock_guard<std::mutex> lock(mu_);
     const std::uint32_t key = (static_cast<std::uint32_t>(f.header.device_id) << 16) | f.header.session_id;
     auto [it, inserted] = seq_.try_emplace(key);
@@ -137,12 +155,12 @@ void Collector::on_frame(const proto::DecodedFrame& f, std::uint64_t now) {
     } else {
         // Older than expected: a TCP resend after reconnect (or UDP reorder).
         ++stats_.duplicate_frames;
-        return;
+        return key;
     }
 
     if (f.header.type == proto::FrameType::Heartbeat) {
         ++stats_.heartbeats;
-        return;
+        return key;
     }
     ++stats_.frames_ok;
     stats_.records += f.header.record_count;
@@ -151,6 +169,28 @@ void Collector::on_frame(const proto::DecodedFrame& f, std::uint64_t now) {
     for (std::size_t i = 0; i < f.header.record_count; ++i) {
         const std::uint64_t ts = f.records[i].timestamp_us;
         latency_.record(now >= ts ? now - ts : 0);
+    }
+    return key;
+}
+
+void Collector::send_ack(int fd, std::uint32_t key) {
+    proto::FrameHeader h;
+    h.type = proto::FrameType::Ack;
+    h.device_id = static_cast<std::uint16_t>(key >> 16);
+    h.session_id = static_cast<std::uint16_t>(key & 0xFFFF);
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        const auto it = seq_.find(key);
+        if (it == seq_.end()) return;
+        h.seq = it->second.expected;
+    }
+    std::array<std::uint8_t, proto::frame_size_for(0)> buf{};
+    const std::size_t n = proto::encode_frame(h, nullptr, 0, buf.data(), buf.size());
+    // Never block the collector on a slow gateway: if the ACK does not fit in
+    // the socket buffer now, the next batch will carry a newer one.
+    if (::send(fd, buf.data(), n, MSG_DONTWAIT | kNoSignal) == static_cast<ssize_t>(n)) {
+        std::lock_guard<std::mutex> lock(mu_);
+        ++stats_.acks_sent;
     }
 }
 
@@ -176,6 +216,7 @@ void Collector::run_tcp(const std::atomic<bool>& stop, std::uint64_t expect, std
         if (pfds[0].revents & POLLIN) {
             Socket s(::accept(sock_.get(), nullptr, nullptr));
             if (s.valid()) {
+                set_nosigpipe(s.get());
                 clients.push_back({std::move(s), std::make_unique<proto::StreamDecoder>()});
                 std::lock_guard<std::mutex> lock(mu_);
                 ++stats_.connections;
@@ -197,10 +238,17 @@ void Collector::run_tcp(const std::atomic<bool>& stop, std::uint64_t expect, std
                 stats_.bytes_received += static_cast<std::uint64_t>(n);
             }
             std::size_t off = 0;
+            bool got_frame = false;
+            std::uint32_t key = 0;
             while (off < static_cast<std::size_t>(n)) {
                 off += c.decoder->feed(buf.data() + off, static_cast<std::size_t>(n) - off);
-                while (c.decoder->next(*frame) == proto::DecodeStatus::Ok) on_frame(*frame, now_us());
+                while (c.decoder->next(*frame) == proto::DecodeStatus::Ok) {
+                    key = on_frame(*frame, now_us());
+                    got_frame = true;
+                }
             }
+            // One cumulative ACK per read, not per frame.
+            if (got_frame) send_ack(c.sock.get(), key);
             std::lock_guard<std::mutex> lock(mu_);
             stats_.crc_errors += c.decoder->crc_errors() - c.crc_seen;
             stats_.header_errors += c.decoder->header_errors() - c.hdr_seen;

@@ -26,7 +26,7 @@ HEADER = struct.Struct("<HBBHHIHH")   # magic ver type device session seq count 
 RECORD = struct.Struct("<QfHBB")      # timestamp_us value sensor_id kind reserved
 HEADER_SIZE, RECORD_SIZE, TRAILER_SIZE = 16, 16, 4
 MAX_RECORDS = 64
-TYPE_DATA, TYPE_HEARTBEAT = 1, 2
+TYPE_DATA, TYPE_HEARTBEAT, TYPE_ACK = 1, 2, 3
 MAGIC_BYTES = struct.pack("<H", MAGIC)
 
 assert HEADER.size == HEADER_SIZE and RECORD.size == RECORD_SIZE
@@ -43,10 +43,12 @@ class Stats:
         self.header_errors = 0
         self.duplicate_frames = 0
         self.missing_frames = 0
+        self.acks_sent = 0
         self.expected: dict[tuple[int, int], int] = {}
         self.kinds: dict[int, int] = {}
 
-    def on_frame(self, device: int, session: int, seq: int, ftype: int, payload: bytes) -> None:
+    def on_frame(self, device: int, session: int, seq: int, ftype: int, payload: bytes) -> tuple[int, int]:
+        """Records one frame and returns its (device, session) key."""
         key = (device, session)
         if key not in self.expected:
             self.missing_frames += seq
@@ -61,14 +63,21 @@ class Stats:
                 self.expected[key] = seq + 1
             else:
                 self.duplicate_frames += 1
-                return
+                return key
         if ftype == TYPE_HEARTBEAT:
             self.heartbeats += 1
-            return
+            return key
         self.frames_ok += 1
         for ts, value, sensor_id, kind, _ in RECORD.iter_unpack(payload):
             self.records += 1
             self.kinds[kind] = self.kinds.get(kind, 0) + 1
+        return key
+
+
+def make_ack(device: int, session: int, next_seq: int) -> bytes:
+    """ACK frame: header only, seq = next sequence number expected."""
+    head = HEADER.pack(MAGIC, VERSION, TYPE_ACK, device, session, next_seq & 0xFFFFFFFF, 0, 0)
+    return head + struct.pack("<I", zlib.crc32(head))
 
 
 def try_decode(buf: bytes | bytearray, start: int = 0):
@@ -91,9 +100,11 @@ def try_decode(buf: bytes | bytearray, start: int = 0):
     return "ok", total, (device, session, seq, ftype, body[HEADER_SIZE:])
 
 
-def drain_stream(buf: bytearray, stats: Stats) -> None:
-    """Decodes every complete frame in buf, resyncing past corrupt bytes."""
+def drain_stream(buf: bytearray, stats: Stats):
+    """Decodes every complete frame in buf, resyncing past corrupt bytes.
+    Returns the key of the last frame decoded, or None."""
     pos = 0
+    last_key = None
     while True:
         idx = buf.find(MAGIC_BYTES, pos)
         if idx < 0:
@@ -105,7 +116,7 @@ def drain_stream(buf: bytearray, stats: Stats) -> None:
             pos = idx
             break
         if status == "ok":
-            stats.on_frame(*fields)
+            last_key = stats.on_frame(*fields)
             pos = idx + total
             continue
         if status == "crc":
@@ -114,6 +125,7 @@ def drain_stream(buf: bytearray, stats: Stats) -> None:
             stats.header_errors += 1
         pos = idx + 1
     del buf[:pos]
+    return last_key
 
 
 def serve(args: argparse.Namespace) -> Stats:
@@ -183,7 +195,13 @@ def serve(args: argparse.Namespace) -> Stats:
                     continue
                 stats.bytes_received += len(data)
                 buffers[conn] += data
-                drain_stream(buffers[conn], stats)
+                key = drain_stream(buffers[conn], stats)
+                if key is not None:
+                    try:
+                        conn.send(make_ack(*key, stats.expected[key]))
+                        stats.acks_sent += 1
+                    except (BlockingIOError, ConnectionError):
+                        pass  # the next batch carries a newer ACK
     return stats
 
 
@@ -202,6 +220,7 @@ def main() -> int:
         "bytes_received": s.bytes_received, "frames_ok": s.frames_ok, "records": s.records,
         "heartbeats": s.heartbeats, "crc_errors": s.crc_errors, "header_errors": s.header_errors,
         "duplicate_frames": s.duplicate_frames, "missing_frames": s.missing_frames,
+        "acks_sent": s.acks_sent,
         "records_by_kind": {str(k): v for k, v in sorted(s.kinds.items())},
     }), flush=True)
     return 0

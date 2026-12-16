@@ -110,6 +110,11 @@ TEST(EndToEnd, TcpDeliversEveryRecordExactlyOnce) {
     EXPECT_EQ(c.crc_errors, 0u);
     EXPECT_EQ(c.header_errors, 0u);
     EXPECT_EQ(c.latency.count, 50000u);
+    // ACKs flowed and released frames; nothing needed resending.
+    EXPECT_GT(c.acks_sent, 0u);
+    EXPECT_GT(g.acks_received, 0u);
+    EXPECT_EQ(g.frames_retransmitted, 0u);
+    EXPECT_EQ(g.ack_timeouts, 0u);
 }
 
 TEST(EndToEnd, UdpDeliversAllRecordsWithoutFaults) {
@@ -215,7 +220,7 @@ TEST(EndToEnd, TcpReconnectsWhenCollectorComesUpLate) {
     EXPECT_EQ(gw->stats().connects, 1u);
 }
 
-TEST(EndToEnd, TcpRecoversWhenCollectorRestartsMidStream) {
+TEST(EndToEnd, TcpWithAcksLosesNothingWhenCollectorRestartsMidStream) {
     auto first = std::make_unique<RunningCollector>(etg::Proto::Tcp);
     const std::uint16_t port = first->port();
     auto cfg = base_config(etg::Proto::Tcp, port);
@@ -240,16 +245,17 @@ TEST(EndToEnd, TcpRecoversWhenCollectorRestartsMidStream) {
 
     EXPECT_GE(g.reconnects, 1u);
     EXPECT_GT(b.records, 0u);
-    // Plain TCP has no application-level acks: frames sitting in the kernel
-    // send buffer when the peer died are lost. The collector sees exactly how
-    // many through the sequence gap, which is what this checks.
-    EXPECT_LE(a.records + b.records, g.produced);
-    // The second collector sees this session for the first time, so its gap
-    // count covers what the first collector got plus what was lost in between.
-    EXPECT_GE(b.missing_frames, a.frames_ok);
-    const std::uint64_t lost_frames = b.missing_frames >= a.frames_ok ? b.missing_frames - a.frames_ok : 0;
-    RecordProperty("frames_lost_in_restart", std::to_string(lost_frames));
     EXPECT_EQ(b.crc_errors, 0u);
+    // With ACKs nothing is lost: every frame the first collector did not
+    // acknowledge stayed in the gateway's window and was resent to the
+    // second. Frames the first one received but had not yet ACKed reach both
+    // (at-least-once), bounded by the window size.
+    EXPECT_GE(a.records + b.records, g.produced);
+    EXPECT_LE(a.records + b.records, g.produced + etg::kRetransmitFrames * etg::proto::kMaxRecords);
+    // The second collector sees the session for the first time; frames
+    // before its first one were all delivered to (and ACKed by) the first.
+    EXPECT_LE(b.missing_frames, a.frames_ok);
+    RecordProperty("frames_retransmitted", std::to_string(g.frames_retransmitted));
 }
 
 // A TCP server that reads everything and never sends an ACK: the shape of
@@ -310,6 +316,21 @@ private:
     std::atomic<int> accepted_{0};
     std::thread thread_;
 };
+
+TEST(EndToEnd, NoAckModeStillWorksWithAckingCollector) {
+    // --no-ack: the gateway ignores ACKs; the graceful close must still let
+    // the collector read the whole stream.
+    RunningCollector col(etg::Proto::Tcp);
+    auto cfg = base_config(etg::Proto::Tcp, col.port());
+    cfg.ack = false;
+    cfg.rate_hz = 0;
+    cfg.max_readings = 50000;
+    cfg.overflow = etg::OverflowPolicy::Block;
+    auto gw = std::make_unique<etg::Gateway>(cfg);
+    run_to_completion(*gw);
+    ASSERT_TRUE(col.wait_records(50000));
+    EXPECT_EQ(col.stats().missing_frames, 0u);
+}
 
 TEST(EndToEnd, AckTimeoutReconnectsAndResendsUnackedFrames) {
     SilentServer server;

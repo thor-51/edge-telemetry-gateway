@@ -47,7 +47,8 @@ struct GatewayConfig {
     // Application-level ACKs (TCP only). The gateway keeps sent frames in a
     // fixed window until the collector acknowledges them, resends them after
     // a reconnect, and treats ack_timeout_ms without progress as a dead link.
-    bool ack = false;
+    // Needs a collector that sends ACKs (both bundled collectors do).
+    bool ack = true;
     std::uint32_t ack_timeout_ms = 2000;
     int connect_timeout_ms = 1000;
     int send_timeout_ms = 2000;

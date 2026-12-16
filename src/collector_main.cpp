@@ -75,7 +75,7 @@ int main(int argc, char** argv) {
     std::printf(
         "{\"role\":\"collector\",\"proto\":\"%s\",\"connections\":%llu,\"bytes_received\":%llu,"
         "\"frames_ok\":%llu,\"records\":%llu,\"heartbeats\":%llu,\"crc_errors\":%llu,"
-        "\"header_errors\":%llu,\"bytes_skipped\":%llu,\"duplicate_frames\":%llu,\"missing_frames\":%llu,"
+        "\"header_errors\":%llu,\"bytes_skipped\":%llu,\"duplicate_frames\":%llu,\"missing_frames\":%llu,\"acks_sent\":%llu,"
         "\"records_per_s\":%.1f,\"latency_us\":{\"count\":%llu,\"mean\":%.1f,\"p50\":%llu,\"p90\":%llu,"
         "\"p99\":%llu,\"p999\":%llu,\"max\":%llu,\"over_range\":%llu}}\n",
         etg::to_string(cfg.proto), static_cast<unsigned long long>(s.connections),
@@ -83,7 +83,7 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(s.records), static_cast<unsigned long long>(s.heartbeats),
         static_cast<unsigned long long>(s.crc_errors), static_cast<unsigned long long>(s.header_errors),
         static_cast<unsigned long long>(s.bytes_skipped), static_cast<unsigned long long>(s.duplicate_frames),
-        static_cast<unsigned long long>(s.missing_frames), rate,
+        static_cast<unsigned long long>(s.missing_frames), static_cast<unsigned long long>(s.acks_sent), rate,
         static_cast<unsigned long long>(s.latency.count), s.latency.mean_us,
         static_cast<unsigned long long>(s.latency.p50_us), static_cast<unsigned long long>(s.latency.p90_us),
         static_cast<unsigned long long>(s.latency.p99_us), static_cast<unsigned long long>(s.latency.p999_us),

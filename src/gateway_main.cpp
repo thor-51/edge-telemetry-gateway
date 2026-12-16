@@ -37,7 +37,7 @@ void usage() {
                  "  --heartbeat-ms MS   idle heartbeat interval, 0 = off (default 1000)\n"
                  "  --overflow drop|block  ring-full policy (default drop)\n"
                  "  --ack / --no-ack    TCP: keep frames until the collector ACKs them,\n"
-                 "                      resend after reconnect (default off)\n"
+                 "                      resend after reconnect (default on)\n"
                  "  --ack-timeout-ms MS reconnect if no ACK progress for MS (default 2000)\n"
                  "  --drop-rate F       inject: fraction of frames not sent (default 0)\n"
                  "  --corrupt-rate F    inject: fraction of frames with a flipped bit (default 0)\n"
