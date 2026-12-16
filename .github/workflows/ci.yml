@@ -13,6 +13,7 @@ jobs:
   build-test:
     name: build + test (${{ matrix.compiler }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -35,6 +36,7 @@ jobs:
   sanitizers:
     name: sanitizer (${{ matrix.sanitizer }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -65,6 +67,7 @@ jobs:
   valgrind:
     name: valgrind memcheck
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
@@ -79,6 +82,7 @@ jobs:
   arm64-qemu:
     name: aarch64 cross-build + tests under QEMU
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Install cross toolchain and QEMU
@@ -99,6 +103,7 @@ jobs:
     # macos-15 runners are Apple silicon: real ARM hardware with ARM's weaker
     # memory ordering, which QEMU on an x86 host does not reproduce.
     runs-on: macos-15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -128,6 +133,7 @@ jobs:
   benchmark:
     name: benchmark (informational)
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     needs: build-test
     steps:
       - uses: actions/checkout@v4
