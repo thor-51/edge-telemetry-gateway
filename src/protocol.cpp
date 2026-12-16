@@ -103,7 +103,8 @@ DecodeStatus decode_frame(const std::uint8_t* data, std::size_t len, DecodedFram
     if (len < 4) return DecodeStatus::NeedMore;
     const std::uint8_t type = data[3];
     if (type != static_cast<std::uint8_t>(FrameType::Data) &&
-        type != static_cast<std::uint8_t>(FrameType::Heartbeat)) {
+        type != static_cast<std::uint8_t>(FrameType::Heartbeat) &&
+        type != static_cast<std::uint8_t>(FrameType::Ack)) {
         return DecodeStatus::BadType;
     }
     if (len < kHeaderSize) return DecodeStatus::NeedMore;

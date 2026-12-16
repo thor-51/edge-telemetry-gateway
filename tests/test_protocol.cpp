@@ -88,6 +88,24 @@ TEST(Protocol, HeartbeatHasNoPayload) {
     EXPECT_EQ(out->header.record_count, 0);
 }
 
+TEST(Protocol, AckFrameRoundTrips) {
+    const auto f = encode(1234, {}, FrameType::Ack);
+    ASSERT_EQ(f.size(), frame_size_for(0));
+    auto out = std::make_unique<DecodedFrame>();
+    ASSERT_EQ(decode_frame(f.data(), f.size(), *out), DecodeStatus::Ok);
+    EXPECT_EQ(out->header.type, FrameType::Ack);
+    EXPECT_EQ(out->header.seq, 1234u);
+    EXPECT_EQ(out->header.session_id, 0xBEEF);
+}
+
+TEST(Protocol, SeqBeforeHandlesWrapAround) {
+    EXPECT_TRUE(seq_before(1, 2));
+    EXPECT_FALSE(seq_before(2, 2));
+    EXPECT_FALSE(seq_before(3, 2));
+    EXPECT_TRUE(seq_before(0xFFFFFFFEu, 1));   // just before the wrap
+    EXPECT_FALSE(seq_before(1, 0xFFFFFFFEu));
+}
+
 TEST(Protocol, EncodeRejectsTooManyRecordsOrSmallBuffer) {
     const auto recs = make_readings(kMaxRecords + 1);
     std::array<std::uint8_t, kMaxFrameSize + 64> buf{};
@@ -131,7 +149,7 @@ TEST(Protocol, SpecificHeaderErrors) {
     EXPECT_EQ(decode_frame(bad.data(), bad.size(), *out), DecodeStatus::BadMagic);
     bad = good; bad[2] = 9;
     EXPECT_EQ(decode_frame(bad.data(), bad.size(), *out), DecodeStatus::BadVersion);
-    bad = good; bad[3] = 7;
+    bad = good; bad[3] = 7;  // 1-3 are valid types
     EXPECT_EQ(decode_frame(bad.data(), bad.size(), *out), DecodeStatus::BadType);
     bad = good; bad[14] = 17;  // payload_len != count * 16
     EXPECT_EQ(decode_frame(bad.data(), bad.size(), *out), DecodeStatus::BadLength);

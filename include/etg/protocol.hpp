@@ -8,11 +8,14 @@
 //   off  size  field
 //   0    2     magic        0x4754 ("TG" on the wire)
 //   2    1     version      1
-//   3    1     type         1 = DATA, 2 = HEARTBEAT
+//   3    1     type         1 = DATA, 2 = HEARTBEAT, 3 = ACK
 //   4    2     device_id    which edge device sent this
 //   6    2     session_id   random per gateway start; lets the collector tell
 //                           a restarted gateway (seq back to 0) from duplicates
-//   8    4     seq          frame sequence number, +1 per frame
+//   8    4     seq          frame sequence number, +1 per frame. In an ACK
+//                           (collector -> gateway) it is the next seq the
+//                           collector expects: every earlier frame of that
+//                           (device_id, session_id) has been received.
 //   12   2     record_count number of records in the payload (<= 64)
 //   14   2     payload_len  must equal record_count * 16
 //
@@ -42,7 +45,13 @@ inline constexpr std::size_t kMaxRecords = 64;
 inline constexpr std::size_t kMaxPayload = kMaxRecords * kRecordSize;
 inline constexpr std::size_t kMaxFrameSize = kHeaderSize + kMaxPayload + kTrailerSize;
 
-enum class FrameType : std::uint8_t { Data = 1, Heartbeat = 2 };
+enum class FrameType : std::uint8_t { Data = 1, Heartbeat = 2, Ack = 3 };
+
+// True if sequence number a comes before b, allowing for 32-bit wrap-around
+// (serial number arithmetic, as in TCP).
+constexpr bool seq_before(std::uint32_t a, std::uint32_t b) noexcept {
+    return static_cast<std::int32_t>(a - b) < 0;
+}
 
 enum class SensorKind : std::uint8_t {
     Temperature = 1,  // degrees C
