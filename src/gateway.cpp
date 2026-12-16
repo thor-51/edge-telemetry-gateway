@@ -119,14 +119,62 @@ void Gateway::producer_loop() {
     producer_done_.store(true, std::memory_order_release);
 }
 
+bool Gateway::poll_acks(Transport& transport, std::uint64_t& last_progress_us) {
+    std::uint8_t buf[512];
+    for (;;) {
+        const long n = transport.recv_some(buf, sizeof buf);
+        if (n < 0) return false;  // peer closed; reconnect path takes over
+        if (n == 0) return true;
+        std::size_t off = 0;
+        while (off < static_cast<std::size_t>(n)) {
+            off += ack_decoder_.feed(buf + off, static_cast<std::size_t>(n) - off);
+            while (ack_decoder_.next(ack_frame_) == proto::DecodeStatus::Ok) {
+                const proto::FrameHeader& h = ack_frame_.header;
+                if (h.type != proto::FrameType::Ack || h.device_id != cfg_.device_id ||
+                    h.session_id != cfg_.session_id) {
+                    continue;
+                }
+                if (window_.ack(h.seq) > 0) {
+                    bump(acks_received_);
+                    last_progress_us = now_us();
+                }
+            }
+        }
+    }
+}
+
+bool Gateway::resend_window(Transport& transport) {
+    for (std::size_t i = 0; i < window_.size(); ++i) {
+        auto& slot = window_.at(i);
+        if (transport.send_all(slot.bytes.data(), slot.len) != SendResult::Ok) return false;
+        if (slot.sent_once) {
+            bump(frames_retransmitted_);
+        } else {
+            // First transmission of a frame whose original send failed.
+            slot.sent_once = true;
+            if (slot.heartbeat) {
+                bump(heartbeats_sent_);
+            } else {
+                bump(frames_sent_);
+                bump(records_sent_, slot.records);
+            }
+        }
+        bump(bytes_sent_, slot.len);
+    }
+    return true;
+}
+
 void Gateway::sender_loop() {
     using proto::FrameType;
 
     Transport transport(cfg_.proto, cfg_.host, cfg_.port, cfg_.connect_timeout_ms, cfg_.send_timeout_ms);
     Backoff backoff(cfg_.backoff_initial_ms, cfg_.backoff_max_ms, cfg_.seed);
     XorShift64 fault_rng(cfg_.seed ^ 0xFA017ull);
+    const bool ack_mode = cfg_.ack && cfg_.proto == Proto::Tcp;
+    const std::uint64_t ack_timeout_us = static_cast<std::uint64_t>(cfg_.ack_timeout_ms) * 1000;
 
-    // All working storage is fixed-size and lives on this thread's stack.
+    // All working storage is fixed-size: these arrays on this thread's
+    // stack, the retransmit window and ACK decoder as Gateway members.
     std::array<proto::Reading, proto::kMaxRecords> batch{};
     std::array<std::uint8_t, proto::kMaxFrameSize> frame{};
     std::size_t batch_n = 0;
@@ -136,8 +184,10 @@ void Gateway::sender_loop() {
     bool pending = false;
     bool pending_is_heartbeat = false;
     bool ever_connected = false;
+    bool stalled = false;
     std::uint32_t seq = 0;
     std::uint64_t last_send_us = now_us();
+    std::uint64_t last_ack_progress_us = now_us();
     const std::size_t batch_size = cfg_.batch_size;
     const std::uint64_t heartbeat_us = static_cast<std::uint64_t>(cfg_.heartbeat_ms) * 1000;
 
@@ -146,7 +196,21 @@ void Gateway::sender_loop() {
     header.session_id = cfg_.session_id;
 
     while (!hard_stop_.load(std::memory_order_acquire)) {
-        if (!pending) {
+        if (ack_mode && transport.connected()) {
+            poll_acks(transport, last_ack_progress_us);
+            // Frames outstanding but no ACK progress for too long: the link
+            // or the collector is stuck. Reconnect, which resends the window.
+            if (transport.connected() && !window_.empty() && now_us() - last_ack_progress_us > ack_timeout_us) {
+                bump(ack_timeouts_);
+                transport.close();
+            }
+        }
+
+        const bool window_full = ack_mode && window_.full();
+        if (window_full && !stalled) bump(window_full_stalls_);
+        stalled = window_full;
+
+        if (!pending && !window_full) {
             if (batch_n < batch_size) {
                 const std::size_t got = ring_.pop_bulk(batch.data() + batch_n, batch_size - batch_n);
                 if (got > 0 && batch_n == 0) batch_started_us = now_us();
@@ -188,7 +252,8 @@ void Gateway::sender_loop() {
                     bump(injected_corrupt_records_, frame_records);
                 }
             } else if (batch_n == 0) {
-                if (producer_done && ring_empty) break;  // everything flushed
+                // Done once everything is flushed and, in ACK mode, acknowledged.
+                if (producer_done && ring_empty && (!ack_mode || window_.empty())) break;
                 if (heartbeat_us != 0 && now - last_send_us >= heartbeat_us) {
                     header.type = FrameType::Heartbeat;
                     header.seq = seq++;
@@ -196,10 +261,12 @@ void Gateway::sender_loop() {
                     frame_records = 0;
                     pending = true;
                     pending_is_heartbeat = true;
-                } else {
+                } else if (!ack_mode || window_.empty() || transport.connected()) {
                     std::this_thread::sleep_for(std::chrono::microseconds(50));
                     continue;
                 }
+                // else: unacknowledged frames and no connection; fall through
+                // to reconnect so they get resent.
             } else {
                 // Partial batch: wait a little for more data or the flush deadline.
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
@@ -208,6 +275,7 @@ void Gateway::sender_loop() {
         }
 
         if (!transport.connected()) {
+            if (!pending && (!ack_mode || window_.empty())) continue;
             if (!transport.connect()) {
                 if (!sleep_unless_stopped(backoff.next_delay_ms())) break;
                 continue;
@@ -215,6 +283,45 @@ void Gateway::sender_loop() {
             bump(connects_);
             if (ever_connected) bump(reconnects_);
             ever_connected = true;
+            if (ack_mode) {
+                ack_decoder_ = proto::StreamDecoder{};  // fresh stream, fresh decoder
+                last_ack_progress_us = now_us();
+                if (!resend_window(transport)) {
+                    bump(send_errors_);
+                    if (!sleep_unless_stopped(backoff.next_delay_ms())) break;
+                    continue;
+                }
+            }
+        }
+
+        if (!pending) {
+            // Window full: wait for ACKs to free a slot.
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+            continue;
+        }
+
+        if (ack_mode) {
+            // The window owns the frame from here on: if this send fails it
+            // goes out again after the reconnect.
+            if (window_.empty()) last_ack_progress_us = now_us();
+            auto& slot = window_.push(header.seq, frame.data(), frame_len, frame_records, pending_is_heartbeat);
+            pending = false;
+            if (transport.send_all(slot.bytes.data(), slot.len) == SendResult::Ok) {
+                slot.sent_once = true;
+                if (slot.heartbeat) {
+                    bump(heartbeats_sent_);
+                } else {
+                    bump(frames_sent_);
+                    bump(records_sent_, slot.records);
+                }
+                bump(bytes_sent_, slot.len);
+                last_send_us = now_us();
+                backoff.reset();
+            } else {
+                bump(send_errors_);
+                if (!sleep_unless_stopped(backoff.next_delay_ms())) break;
+            }
+            continue;
         }
 
         if (transport.send_all(frame.data(), frame_len) == SendResult::Ok) {
@@ -237,6 +344,9 @@ void Gateway::sender_loop() {
             }
         }
     }
+    // Half-close and drain instead of a plain close(), so the collector gets
+    // every byte we sent (see Transport::close_gracefully).
+    transport.close_gracefully(500);
     sender_done_.store(true, std::memory_order_release);
 }
 
@@ -257,6 +367,10 @@ GatewayStats Gateway::stats() const noexcept {
     s.injected_corruptions = injected_corruptions_.load(r);
     s.injected_corrupt_records = injected_corrupt_records_.load(r);
     s.ring_high_water = ring_high_water_.load(r);
+    s.acks_received = acks_received_.load(r);
+    s.frames_retransmitted = frames_retransmitted_.load(r);
+    s.ack_timeouts = ack_timeouts_.load(r);
+    s.window_full_stalls = window_full_stalls_.load(r);
     return s;
 }
 
