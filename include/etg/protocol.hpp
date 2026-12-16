@@ -131,6 +131,10 @@ public:
 
 private:
     void compact() noexcept;
+    // Offset (> 0) of the first complete, CRC-valid frame strictly after the
+    // start of the buffered bytes, or 0 if there is none.
+    static std::size_t find_valid_frame_after(const std::uint8_t* start, std::size_t avail,
+                                              DecodedFrame& scratch) noexcept;
 
     std::array<std::uint8_t, kBufferSize> buf_{};
     std::size_t begin_ = 0;

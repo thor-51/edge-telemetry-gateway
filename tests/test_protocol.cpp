@@ -223,6 +223,26 @@ TEST(StreamDecoder, ResyncsAfterCorruptFrame) {
     EXPECT_GE(dec.crc_errors(), 1u);
 }
 
+TEST(StreamDecoder, FakeHeaderAtEndOfStreamDoesNotHideRealFrames) {
+    // A corrupt frame can leave bytes that look like a valid header claiming
+    // a long payload. If the stream ends inside that claimed length, the real
+    // frames sitting there must still be delivered without more input.
+    std::vector<std::uint8_t> stream = make_stream(2);
+    const std::uint8_t fake[16] = {0x54, 0x47, kVersion, 1, 0, 0, 0, 0,
+                                   0, 0, 0, 0, 64, 0, 0x00, 0x04};  // 64 records, 1024 bytes
+    stream.insert(stream.end(), fake, fake + sizeof fake);
+    std::vector<std::uint32_t> want = {0, 1};
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        const auto f = encode(100 + i, make_readings(4, i + 7));  // 84 bytes each
+        stream.insert(stream.end(), f.begin(), f.end());
+        want.push_back(100 + i);
+    }
+    ASSERT_LT(stream.size() - frame_size_for(4) * 3 - 16, stream.size());
+    StreamDecoder dec;
+    EXPECT_EQ(feed_all(dec, stream, 4096), want);
+    EXPECT_EQ(dec.buffered(), 0u);
+}
+
 TEST(StreamDecoder, SurvivesRandomNoiseWithoutFalseFrames) {
     // Pure noise must not crash, overflow, or decode as a valid frame.
     etg::XorShift64 rng(12345);
