@@ -177,6 +177,18 @@ void Gateway::sender_loop() {
     // stack, the retransmit window and ACK decoder as Gateway members.
     std::array<proto::Reading, proto::kMaxRecords> batch{};
     std::array<std::uint8_t, proto::kMaxFrameSize> frame{};
+    std::array<std::uint8_t, proto::kMaxFrameSize> wire{};  // damaged copy for fault injection
+    bool corrupt_next_send = false;
+    std::size_t corrupt_pos = 0;
+    std::uint8_t corrupt_mask = 0;
+    // Sends a frame, applying any pending injected corruption to a copy.
+    auto send_frame = [&](const std::uint8_t* bytes, std::size_t len) {
+        if (!corrupt_next_send) return transport.send_all(bytes, len);
+        corrupt_next_send = false;  // the damage happens to one transmission only
+        std::memcpy(wire.data(), bytes, len);
+        wire[corrupt_pos] ^= corrupt_mask;
+        return transport.send_all(wire.data(), len);
+    };
     std::size_t batch_n = 0;
     std::uint64_t batch_started_us = 0;
     std::size_t frame_len = 0;
@@ -243,11 +255,15 @@ void Gateway::sender_loop() {
                     continue;
                 }
                 if (cfg_.inject_corrupt_rate > 0.0 && fault_rng.uniform() < cfg_.inject_corrupt_rate) {
-                    // Flip one bit in the payload/CRC region so the frame
-                    // still looks like a frame and must be caught by the CRC.
+                    // Damage one bit in the payload/CRC region on this
+                    // frame's first transmission only, the way a bad link
+                    // would: the sender's copy (and so any retransmission)
+                    // stays intact. Corrupting the stored copy instead made
+                    // a corrupted final frame unrecoverable in ACK mode.
                     const std::size_t lo = proto::kHeaderSize;
-                    const std::size_t pos = lo + static_cast<std::size_t>(fault_rng.next() % (frame_len - lo));
-                    frame[pos] ^= static_cast<std::uint8_t>(1u << (fault_rng.next() % 8));
+                    corrupt_pos = lo + static_cast<std::size_t>(fault_rng.next() % (frame_len - lo));
+                    corrupt_mask = static_cast<std::uint8_t>(1u << (fault_rng.next() % 8));
+                    corrupt_next_send = true;
                     bump(injected_corruptions_);
                     bump(injected_corrupt_records_, frame_records);
                 }
@@ -306,7 +322,7 @@ void Gateway::sender_loop() {
             if (window_.empty()) last_ack_progress_us = now_us();
             auto& slot = window_.push(header.seq, frame.data(), frame_len, frame_records, pending_is_heartbeat);
             pending = false;
-            if (transport.send_all(slot.bytes.data(), slot.len) == SendResult::Ok) {
+            if (send_frame(slot.bytes.data(), slot.len) == SendResult::Ok) {
                 slot.sent_once = true;
                 if (slot.heartbeat) {
                     bump(heartbeats_sent_);
@@ -324,7 +340,7 @@ void Gateway::sender_loop() {
             continue;
         }
 
-        if (transport.send_all(frame.data(), frame_len) == SendResult::Ok) {
+        if (send_frame(frame.data(), frame_len) == SendResult::Ok) {
             if (pending_is_heartbeat) {
                 bump(heartbeats_sent_);
             } else {

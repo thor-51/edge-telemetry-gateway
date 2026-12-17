@@ -101,7 +101,7 @@ cmake --build build-arm64 && ctest --test-dir build-arm64
 
 ## Testing
 
-There are 57 GoogleTest cases in two binaries, plus a cross-language interop script.
+There are 58 GoogleTest cases in two binaries, plus a cross-language interop script.
 
 | area | what is checked |
 |---|---|
