@@ -57,6 +57,18 @@ public:
     // so the caller can reconnect and resend. No heap use.
     SendResult send_all(const std::uint8_t* data, std::size_t len) noexcept;
 
+    // Non-blocking read of whatever the peer has sent (TCP: collector ACKs).
+    // Returns bytes read, 0 if nothing is waiting, or -1 if the connection
+    // closed or failed (the socket is then closed).
+    long recv_some(std::uint8_t* buf, std::size_t cap) noexcept;
+
+    // Orderly TCP shutdown: half-close our side, read and discard whatever
+    // the peer still sends until it closes too (or the timeout passes), then
+    // close. Closing a socket with unread data in it makes the kernel send a
+    // RST, and a RST makes the peer discard data it has received but not yet
+    // read: the tail of our stream.
+    void close_gracefully(int timeout_ms) noexcept;
+
     Proto proto() const noexcept { return proto_; }
     int last_errno() const noexcept { return last_errno_; }
 

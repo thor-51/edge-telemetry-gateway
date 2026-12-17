@@ -1,7 +1,11 @@
 name: CI
 
+# Run on pull requests and on main. Branch pushes are covered by the PR run;
+# also running on every branch push doubled the jobs (and the scarce macOS
+# runners), which left macOS jobs queued until GitHub cancelled them.
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 

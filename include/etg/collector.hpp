@@ -42,6 +42,7 @@ struct CollectorStats {
     std::uint64_t bytes_skipped = 0;
     std::uint64_t duplicate_frames = 0;
     std::uint64_t missing_frames = 0;  // seq gaps
+    std::uint64_t acks_sent = 0;       // TCP only
     std::uint64_t first_record_us = 0;
     std::uint64_t last_record_us = 0;
     LatencySummary latency;
@@ -85,7 +86,9 @@ private:
 
     void run_tcp(const std::atomic<bool>& stop, std::uint64_t expect, std::uint64_t deadline_us);
     void run_udp(const std::atomic<bool>& stop, std::uint64_t expect, std::uint64_t deadline_us);
-    void on_frame(const proto::DecodedFrame& f, std::uint64_t now);
+    // Returns the (device, session) key the frame belongs to.
+    std::uint32_t on_frame(const proto::DecodedFrame& f, std::uint64_t now);
+    void send_ack(int fd, std::uint32_t key);
     bool done(const std::atomic<bool>& stop, std::uint64_t expect, std::uint64_t deadline_us) const;
 
     CollectorConfig cfg_;

@@ -16,6 +16,7 @@
 #include <thread>
 
 #include "etg/protocol.hpp"
+#include "etg/retransmit_window.hpp"
 #include "etg/ring_buffer.hpp"
 #include "etg/transport.hpp"
 
@@ -43,6 +44,12 @@ struct GatewayConfig {
     OverflowPolicy overflow = OverflowPolicy::DropNewest;
     std::uint32_t backoff_initial_ms = 100;
     std::uint32_t backoff_max_ms = 5000;
+    // Application-level ACKs (TCP only). The gateway keeps sent frames in a
+    // fixed window until the collector acknowledges them, resends them after
+    // a reconnect, and treats ack_timeout_ms without progress as a dead link.
+    // Needs a collector that sends ACKs (both bundled collectors do).
+    bool ack = true;
+    std::uint32_t ack_timeout_ms = 2000;
     int connect_timeout_ms = 1000;
     int send_timeout_ms = 2000;
     // Fault injection (for tests and demos).
@@ -66,6 +73,10 @@ struct GatewayStats {
     std::uint64_t injected_corruptions = 0;
     std::uint64_t injected_corrupt_records = 0;
     std::size_t ring_high_water = 0;
+    std::uint64_t acks_received = 0;        // ACKs that released at least one frame
+    std::uint64_t frames_retransmitted = 0;
+    std::uint64_t ack_timeouts = 0;
+    std::uint64_t window_full_stalls = 0;   // times sending paused for a full window
 };
 
 class Gateway {
@@ -91,9 +102,20 @@ private:
     void producer_loop();
     void sender_loop();
     bool sleep_unless_stopped(std::uint32_t ms) const;
+    // Reads pending ACKs and releases acknowledged frames. Returns false if
+    // the connection turned out to be closed.
+    bool poll_acks(Transport& transport, std::uint64_t& last_progress_us);
+    // Resends every unacknowledged frame after a reconnect.
+    bool resend_window(Transport& transport);
 
     GatewayConfig cfg_;
     SpscRingBuffer<proto::Reading, kRingCapacity> ring_;
+
+    // Sender-thread-only state for ACK mode. Members rather than locals so
+    // the ~72 KiB lives with the Gateway object, not on a thread stack.
+    RetransmitWindow window_;
+    proto::StreamDecoder ack_decoder_;
+    proto::DecodedFrame ack_frame_;
 
     std::atomic<bool> stop_producing_{false};
     std::atomic<bool> hard_stop_{false};
@@ -110,6 +132,8 @@ private:
     std::atomic<std::uint64_t> injected_drops_{0}, injected_drop_records_{0};
     std::atomic<std::uint64_t> injected_corruptions_{0}, injected_corrupt_records_{0};
     std::atomic<std::size_t> ring_high_water_{0};
+    std::atomic<std::uint64_t> acks_received_{0}, frames_retransmitted_{0};
+    std::atomic<std::uint64_t> ack_timeouts_{0}, window_full_stalls_{0};
 
     std::thread producer_;
     std::thread sender_;

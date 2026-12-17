@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <utility>
 
 namespace etg {
@@ -158,6 +159,42 @@ SendResult Transport::send_all(const std::uint8_t* data, std::size_t len) noexce
         return SendResult::Failed;
     }
     return SendResult::Ok;
+}
+
+long Transport::recv_some(std::uint8_t* buf, std::size_t cap) noexcept {
+    if (!sock_.valid()) return -1;
+    for (;;) {
+        const ssize_t n = ::recv(sock_.get(), buf, cap, MSG_DONTWAIT);
+        if (n > 0) return static_cast<long>(n);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+        last_errno_ = n == 0 ? ECONNRESET : errno;
+        sock_.reset();
+        return -1;
+    }
+}
+
+void Transport::close_gracefully(int timeout_ms) noexcept {
+    if (!sock_.valid()) return;
+    if (proto_ == Proto::Tcp && ::shutdown(sock_.get(), SHUT_WR) == 0) {
+        std::uint8_t sink[512];
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        for (;;) {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  deadline - std::chrono::steady_clock::now())
+                                  .count();
+            if (left <= 0) break;
+            pollfd pfd{sock_.get(), POLLIN, 0};
+            const int rc = ::poll(&pfd, 1, static_cast<int>(left));
+            if (rc < 0 && errno == EINTR) continue;
+            if (rc <= 0) break;
+            const ssize_t n = ::recv(sock_.get(), sink, sizeof sink, 0);
+            if (n > 0) continue;
+            if (n < 0 && errno == EINTR) continue;
+            break;  // EOF from the peer, or an error: either way we are done
+        }
+    }
+    sock_.reset();
 }
 
 std::uint32_t Backoff::next_delay_ms() noexcept {

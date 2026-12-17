@@ -103,7 +103,8 @@ DecodeStatus decode_frame(const std::uint8_t* data, std::size_t len, DecodedFram
     if (len < 4) return DecodeStatus::NeedMore;
     const std::uint8_t type = data[3];
     if (type != static_cast<std::uint8_t>(FrameType::Data) &&
-        type != static_cast<std::uint8_t>(FrameType::Heartbeat)) {
+        type != static_cast<std::uint8_t>(FrameType::Heartbeat) &&
+        type != static_cast<std::uint8_t>(FrameType::Ack)) {
         return DecodeStatus::BadType;
     }
     if (len < kHeaderSize) return DecodeStatus::NeedMore;
@@ -135,6 +136,17 @@ DecodeStatus decode_frame(const std::uint8_t* data, std::size_t len, DecodedFram
     }
     out.frame_size = total;
     return DecodeStatus::Ok;
+}
+
+std::size_t StreamDecoder::find_valid_frame_after(const std::uint8_t* start, std::size_t avail,
+                                                  DecodedFrame& scratch) noexcept {
+    for (std::size_t pos = 1; pos + kHeaderSize + kTrailerSize <= avail; ++pos) {
+        const void* hit = std::memchr(start + pos, kMagicLo, avail - pos);
+        if (hit == nullptr) return 0;
+        pos = static_cast<std::size_t>(static_cast<const std::uint8_t*>(hit) - start);
+        if (decode_frame(start + pos, avail - pos, scratch) == DecodeStatus::Ok) return pos;
+    }
+    return 0;
 }
 
 void StreamDecoder::compact() noexcept {
@@ -176,9 +188,25 @@ DecodeStatus StreamDecoder::next(DecodedFrame& out) noexcept {
             case DecodeStatus::Ok:
                 begin_ += out.frame_size;
                 return DecodeStatus::Ok;
-            case DecodeStatus::NeedMore:
+            case DecodeStatus::NeedMore: {
+                // The candidate at begin_ is incomplete, so its CRC is still
+                // unchecked: it may be a fake header left by a corrupt frame,
+                // claiming a payload that overlaps real frames. A real frame
+                // cannot start inside another real frame, so if a complete,
+                // CRC-valid frame starts inside the buffered bytes, the
+                // candidate is fake. Without this check, a stream that ends
+                // inside the fake's claimed length would hide those frames
+                // until more bytes arrived, possibly forever.
+                const std::size_t real = find_valid_frame_after(start, avail, out);
+                if (real != 0) {
+                    ++header_errors_;
+                    bytes_skipped_ += real;
+                    begin_ += real;
+                    continue;
+                }
                 compact();
                 return DecodeStatus::NeedMore;
+            }
             case DecodeStatus::BadCrc:
                 ++crc_errors_;
                 break;

@@ -26,7 +26,16 @@ flowchart LR
 
 **Backpressure.** If the link is slow or down, the sender stops draining and the ring fills. The producer then applies `--overflow`: `drop` keeps sampling and counts what was lost, and `block` slows sampling to the link's pace. Both cases are tested with the link down.
 
-**Reliability.** Over TCP, a failed send closes the socket. The sender reconnects with exponential backoff and ±20% jitter (100 ms up to 5 s) and resends the same frame bytes. The collector drops any resulting duplicates by `(device_id, session_id, seq)`. Over UDP nothing is retried, and the collector reports losses as sequence gaps. Each gateway start picks a random `session_id`, so a restarted gateway (seq back to 0) isn't mistaken for a run of duplicates.
+**Reliability.** TCP alone doesn't guarantee delivery to the application: when a collector dies, data already accepted by the kernel on either side is lost. So the collector sends back cumulative **ACKs**: small frames saying "I have everything before seq N". The gateway keeps every sent frame in a fixed **retransmit window** of 64 frames (about 67 KiB, no heap) until it is acknowledged.
+
+- **Reconnects.** When the connection breaks, the gateway reconnects with exponential backoff and ±20% jitter (100 ms up to 5 s), then resends everything still unacknowledged, in order.
+- **Duplicates.** The collector drops duplicates by `(device_id, session_id, seq)`.
+- **Backpressure.** A full window pauses sending, and the pressure reaches the ring buffer and the overflow policy.
+- **Stuck collectors.** If a collector stays connected but stops acknowledging for 2 s, the gateway treats the link as dead, reconnects and resends.
+- **Graceful close.** The gateway half-closes and drains the socket before closing it. Otherwise unread ACKs would make the kernel send a RST, and a RST makes the collector discard data it has received but not yet read.
+- **UDP.** Nothing is retried, and the collector reports losses as sequence gaps.
+
+Each gateway start picks a random `session_id`, so a restarted gateway (seq back to 0) isn't mistaken for a run of duplicates.
 
 ## Wire protocol
 
@@ -36,10 +45,10 @@ All fields are little-endian and written byte by byte. There is no struct castin
 |---|---|---|---|---|---|---|
 | 0 | 2 | magic `0x4754` | | 0 | 8 | timestamp_us |
 | 2 | 1 | version = 1 | | 8 | 4 | value (float32) |
-| 3 | 1 | type (1 data, 2 heartbeat) | | 12 | 2 | sensor_id |
+| 3 | 1 | type (1 data, 2 heartbeat, 3 ack) | | 12 | 2 | sensor_id |
 | 4 | 2 | device_id | | 14 | 1 | kind |
 | 6 | 2 | session_id | | 15 | 1 | reserved |
-| 8 | 4 | seq | | | | |
+| 8 | 4 | seq (in an ACK: next seq expected) | | | | |
 | 12 | 2 | record_count | | | | |
 | 14 | 2 | payload_len (= count × 16) | | | | |
 
@@ -71,7 +80,9 @@ python3 collector/collector.py --proto udp --port 9000
 # UDP with 5% of frames dropped and 5% corrupted; the collector reports both
 ./build/etg-gateway --proto udp --port 9000 --rate 20000 --duration 5 --drop-rate 0.05 --corrupt-rate 0.05
 
-# Kill the collector mid-run and restart it: the gateway reconnects with backoff
+# Kill the collector mid-run and restart it: the gateway reconnects with
+# backoff and resends whatever the old collector had not acknowledged
+# (add --no-ack to see one frame lost per restart instead)
 ./build/etg-gateway --proto tcp --port 9000 --rate 5000 --stats-interval 1
 ```
 
@@ -90,15 +101,16 @@ cmake --build build-arm64 && ctest --test-dir build-arm64
 
 ## Testing
 
-There are 48 GoogleTest cases in two binaries, plus a cross-language interop script.
+There are 57 GoogleTest cases in two binaries, plus a cross-language interop script.
 
 | area | what is checked |
 |---|---|
 | Ring buffer | FIFO order, full/empty edges, wrap-around, bulk pop across the wrap. Two threads move 200k items and every item must arrive exactly once, in order. The same tests run against the lock-free and mutex versions (typed tests). |
 | CRC-32 | Standard check values, incremental equals one-shot, every single-bit flip detected. |
 | Protocol | Round trip for every batch size from 0 to 64 (floats bit-exact); every truncation reports `NeedMore`; **all 288 single-bit flips of a frame are rejected**; each header error is distinguished. |
-| Stream decoder | Correct frames for read sizes from 1 byte to 100 KB; skips leading garbage; resyncs after a corrupt frame; 200 KB of random noise (with planted magic bytes) yields zero false frames. |
-| End to end | Real gateway and collector over loopback. TCP delivers 50,000 of 50,000 records exactly once. Injected UDP drops show up as sequence gaps. Injected corruption is caught by the CRC (UDP: exact count). The TCP stream resyncs and recovers every good frame. The gateway reconnects when the collector starts late and when it restarts mid-stream. With the link down, the gateway drops or blocks as configured. |
+| Stream decoder | Correct frames for read sizes from 1 byte to 100 KB; skips leading garbage; resyncs after a corrupt frame; 200 KB of random noise (with planted magic bytes) yields zero false frames; a fake header at the end of the stream can't hide the real frames behind it. |
+| Retransmit window | Cumulative ACKs release older frames, stale and duplicate ACKs release nothing, slots are reused across wrap-around, and sequence numbers compare correctly across the 32-bit wrap. |
+| End to end | Real gateway and collector over loopback. TCP delivers 50,000 of 50,000 records exactly once. Injected UDP drops show up as sequence gaps. Injected corruption is caught by the CRC (UDP: exact count). The TCP stream resyncs and recovers every good frame. The gateway reconnects when the collector starts late. **A collector restart mid-stream loses no records.** Against a server that reads but never ACKs, the window fills at 64 frames, the ACK timeout fires, and the gateway reconnects and resends the window. With the link down, the gateway drops or blocks as configured. |
 | No allocation | Replaces global `operator new` with a counting version and asserts **zero heap allocations** during ring operations, encode/decode, and 500 ms of the full running pipeline (producer, sender, UDP and collector threads). |
 | Interop | `scripts/interop_test.sh` runs the C++ gateway against the Python collector, written separately from the spec, with and without injected corruption. |
 
@@ -130,6 +142,20 @@ What the numbers show:
 
 - **The flush timer sets latency at low rates.** At 10k readings/s a 64-record batch takes 6.4 ms to fill, so the flush timer decides when frames go out. Cutting it from 2 ms to 200 µs drops p50 latency from 1.1 ms to 0.2 ms on both machines, at the cost of more, smaller frames. That's the throughput-versus-latency choice an edge device has to make, and it is one command-line flag here.
 - **UDP has no flow control, and the collector proves it.** On the M4, the unthrottled gateway sends 14.25M records/s, but the single-threaded collector keeps up with only about a quarter of that. The kernel drops the rest when the receive buffer fills. The collector counts every lost frame through sequence gaps (837,608 of them, at 64 records each), which is the point of having sequence numbers. On the 2-vCPU VM the same case loses nothing, because the sender shares cores with the collector and can't outrun it. At a sustainable 1M records/s, UDP loses nothing on either machine and has the lowest latency of any case.
+
+### Collector crashes: what the ACKs buy
+
+Measured on the 2-vCPU Linux VM by stopping the collector mid-stream and starting a new one on the same port.
+
+| scenario | `--no-ack` | with ACKs (default) |
+|---|---|---|
+| Collector stopped (SIGTERM) at 50k records/s, 5 runs each | **64 records lost every run** (one frame) | **0 lost** in all 5 runs |
+| Collector killed (`kill -9`) at full speed, 3M records, 3 runs | n/a | 32, 56 and 64 frames resent; all 3,000,000 records accounted for in every run |
+
+The two rows show two different mechanisms:
+
+- **Reading the connection.** After SIGTERM, the old collector had acknowledged every frame it received. In ACK mode the gateway reads the socket, so it sees the close and reconnects *before* writing into the dead connection, and nothing needs resending. In `--no-ack` mode it doesn't read, so it writes one more frame into the dead socket, and that frame is lost.
+- **The retransmit window.** `kill -9` at full speed leaves frames in flight that the old collector never processed. Here the gateway resent up to a full window, and the new collector's count closes the books exactly. In run 1, 1,717,056 records were received plus 20,046 earlier frames of 64 records each acknowledged by the old collector, which adds up to 3,000,000.
 
 ### The ring buffer: polling policy matters more than lock-freedom
 
@@ -167,7 +193,9 @@ scripts/       interop_test.sh
 
 ## Known limitations and next steps
 
-- **TCP alone isn't end-to-end delivery.** If the collector dies, frames already accepted by the kernel's send buffer are lost. The collector *detects* this exactly (as a sequence gap; the restart test measures it), but it can't recover them. The fix is application-level ACKs, with the gateway keeping unacknowledged frames in a fixed-size retransmit window.
+- **Delivery across a collector restart is at-least-once, not exactly-once.** Frames the old collector received but hadn't acknowledged yet are resent, so the new one can see up to a window's worth of records again. Exactly-once would need the collector to persist its per-session sequence state, for example next to wherever it stores the data.
+- **A corrupt frame over TCP is skipped, not recovered.** The collector's cumulative ACK moves past a sequence gap, so a frame rejected by the CRC is counted as missing rather than resent. TCP's own checksum makes this rare in practice. Selective NACKs would close the gap.
+- **The window bounds what can be in flight.** 64 frames is up to 4,096 records unacknowledged. On a high-latency link that limits throughput to 64 frames per round trip, so a real deployment would size the window to the link's bandwidth × round-trip time.
 - **Weak memory ordering is now tested on real ARM**, not only under QEMU. QEMU user mode on an x86 host doesn't model ARM's weaker memory ordering, so CI also runs the full suite, including the ring buffer's two-thread stress tests and ThreadSanitizer, on Apple silicon runners. The suite also passes natively on an Apple M4. Testing on a Linux ARM board (a Raspberry Pi or a Graviton instance) is still a useful next step.
 - Stretch goals: an MQTT bridge on the collector, TLS for the TCP link, and a `tc netem`-based test with real packet loss and delay.
 

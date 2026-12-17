@@ -88,6 +88,7 @@ if(ETG_BUILD_TESTS)
     tests/test_crc32.cpp
     tests/test_protocol.cpp
     tests/test_transport.cpp
+    tests/test_retransmit_window.cpp
     tests/test_end_to_end.cpp)
   target_link_libraries(etg_tests PRIVATE etg etg_options GTest::gtest_main)
   gtest_discover_tests(etg_tests DISCOVERY_MODE PRE_TEST PROPERTIES TIMEOUT 60)

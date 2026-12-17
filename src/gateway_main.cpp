@@ -36,6 +36,9 @@ void usage() {
                  "  --flush-us US       max wait before sending a partial frame (default 2000)\n"
                  "  --heartbeat-ms MS   idle heartbeat interval, 0 = off (default 1000)\n"
                  "  --overflow drop|block  ring-full policy (default drop)\n"
+                 "  --ack / --no-ack    TCP: keep frames until the collector ACKs them,\n"
+                 "                      resend after reconnect (default on)\n"
+                 "  --ack-timeout-ms MS reconnect if no ACK progress for MS (default 2000)\n"
                  "  --drop-rate F       inject: fraction of frames not sent (default 0)\n"
                  "  --corrupt-rate F    inject: fraction of frames with a flipped bit (default 0)\n"
                  "  --stats-interval S  print progress to stderr every S seconds, 0 = off (default 0)\n");
@@ -49,7 +52,8 @@ void print_stats_json(const etg::Gateway& gw, double elapsed_s) {
         "\"heartbeats_sent\":%llu,\"send_errors\":%llu,\"connects\":%llu,\"reconnects\":%llu,"
         "\"injected_drops\":%llu,\"injected_drop_records\":%llu,\"injected_corruptions\":%llu,"
         "\"injected_corrupt_records\":%llu,\"ring_high_water\":%zu,\"ring_capacity\":%zu,"
-        "\"max_rss_kib\":%llu,\"anon_rss_kib\":%llu}\n",
+        "\"max_rss_kib\":%llu,\"anon_rss_kib\":%llu,\"ack\":%s,\"acks_received\":%llu,"
+        "\"frames_retransmitted\":%llu,\"ack_timeouts\":%llu,\"window_full_stalls\":%llu}\n",
         etg::to_string(gw.config().proto), elapsed_s, static_cast<unsigned long long>(s.produced),
         static_cast<unsigned long long>(s.dropped_overflow), static_cast<unsigned long long>(s.frames_sent),
         static_cast<unsigned long long>(s.records_sent), static_cast<unsigned long long>(s.bytes_sent),
@@ -60,7 +64,9 @@ void print_stats_json(const etg::Gateway& gw, double elapsed_s) {
         static_cast<unsigned long long>(s.injected_corruptions),
         static_cast<unsigned long long>(s.injected_corrupt_records), s.ring_high_water,
         etg::kRingCapacity, static_cast<unsigned long long>(etg::max_rss_kib()),
-        static_cast<unsigned long long>(etg::anon_rss_kib()));
+        static_cast<unsigned long long>(etg::anon_rss_kib()), gw.config().ack ? "true" : "false",
+        static_cast<unsigned long long>(s.acks_received), static_cast<unsigned long long>(s.frames_retransmitted),
+        static_cast<unsigned long long>(s.ack_timeouts), static_cast<unsigned long long>(s.window_full_stalls));
     std::fflush(stdout);
 }
 
@@ -99,6 +105,9 @@ int main(int argc, char** argv) {
             else if (p == "block") cfg.overflow = etg::OverflowPolicy::Block;
             else { usage(); return 2; }
         }
+        else if (a == "--ack") cfg.ack = true;
+        else if (a == "--no-ack") cfg.ack = false;
+        else if (a == "--ack-timeout-ms") cfg.ack_timeout_ms = static_cast<std::uint32_t>(std::atoi(val()));
         else if (a == "--drop-rate") cfg.inject_drop_rate = std::atof(val());
         else if (a == "--corrupt-rate") cfg.inject_corrupt_rate = std::atof(val());
         else if (a == "--stats-interval") stats_interval_s = std::atof(val());

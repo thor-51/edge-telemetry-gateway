@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -12,6 +13,7 @@
 #include <memory>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 #include "etg/collector.hpp"
 #include "etg/gateway.hpp"
@@ -108,6 +110,11 @@ TEST(EndToEnd, TcpDeliversEveryRecordExactlyOnce) {
     EXPECT_EQ(c.crc_errors, 0u);
     EXPECT_EQ(c.header_errors, 0u);
     EXPECT_EQ(c.latency.count, 50000u);
+    // ACKs flowed and released frames; nothing needed resending.
+    EXPECT_GT(c.acks_sent, 0u);
+    EXPECT_GT(g.acks_received, 0u);
+    EXPECT_EQ(g.frames_retransmitted, 0u);
+    EXPECT_EQ(g.ack_timeouts, 0u);
 }
 
 TEST(EndToEnd, UdpDeliversAllRecordsWithoutFaults) {
@@ -213,7 +220,7 @@ TEST(EndToEnd, TcpReconnectsWhenCollectorComesUpLate) {
     EXPECT_EQ(gw->stats().connects, 1u);
 }
 
-TEST(EndToEnd, TcpRecoversWhenCollectorRestartsMidStream) {
+TEST(EndToEnd, TcpWithAcksLosesNothingWhenCollectorRestartsMidStream) {
     auto first = std::make_unique<RunningCollector>(etg::Proto::Tcp);
     const std::uint16_t port = first->port();
     auto cfg = base_config(etg::Proto::Tcp, port);
@@ -238,16 +245,115 @@ TEST(EndToEnd, TcpRecoversWhenCollectorRestartsMidStream) {
 
     EXPECT_GE(g.reconnects, 1u);
     EXPECT_GT(b.records, 0u);
-    // Plain TCP has no application-level acks: frames sitting in the kernel
-    // send buffer when the peer died are lost. The collector sees exactly how
-    // many through the sequence gap, which is what this checks.
-    EXPECT_LE(a.records + b.records, g.produced);
-    // The second collector sees this session for the first time, so its gap
-    // count covers what the first collector got plus what was lost in between.
-    EXPECT_GE(b.missing_frames, a.frames_ok);
-    const std::uint64_t lost_frames = b.missing_frames >= a.frames_ok ? b.missing_frames - a.frames_ok : 0;
-    RecordProperty("frames_lost_in_restart", std::to_string(lost_frames));
     EXPECT_EQ(b.crc_errors, 0u);
+    // With ACKs nothing is lost: every frame the first collector did not
+    // acknowledge stayed in the gateway's window and was resent to the
+    // second. Frames the first one received but had not yet ACKed reach both
+    // (at-least-once), bounded by the window size.
+    EXPECT_GE(a.records + b.records, g.produced);
+    EXPECT_LE(a.records + b.records, g.produced + etg::kRetransmitFrames * etg::proto::kMaxRecords);
+    // The second collector sees the session for the first time; frames
+    // before its first one were all delivered to (and ACKed by) the first.
+    EXPECT_LE(b.missing_frames, a.frames_ok);
+    RecordProperty("frames_retransmitted", std::to_string(g.frames_retransmitted));
+}
+
+// A TCP server that reads everything and never sends an ACK: the shape of
+// a collector that is alive at the TCP level but stuck at the application
+// level.
+class SilentServer {
+public:
+    SilentServer() : listen_(::socket(AF_INET, SOCK_STREAM, 0)) {
+        int one = 1;
+        ::setsockopt(listen_.get(), SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (::bind(listen_.get(), reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0 ||
+            ::listen(listen_.get(), 8) != 0) {
+            throw std::runtime_error("silent server bind/listen");
+        }
+        socklen_t len = sizeof addr;
+        ::getsockname(listen_.get(), reinterpret_cast<sockaddr*>(&addr), &len);
+        port_ = ntohs(addr.sin_port);
+        thread_ = std::thread([this] { serve(); });
+    }
+    ~SilentServer() {
+        stop_ = true;
+        thread_.join();
+    }
+    std::uint16_t port() const { return port_; }
+    int accepted() const { return accepted_.load(); }
+
+private:
+    void serve() {
+        std::vector<etg::Socket> clients;
+        std::vector<pollfd> pfds;
+        char buf[65536];
+        while (!stop_) {
+            pfds.clear();
+            pfds.push_back({listen_.get(), POLLIN, 0});
+            for (const auto& c : clients) pfds.push_back({c.get(), POLLIN, 0});
+            if (::poll(pfds.data(), pfds.size(), 20) <= 0) continue;
+            if (pfds[0].revents & POLLIN) {
+                etg::Socket s(::accept(listen_.get(), nullptr, nullptr));
+                if (s.valid()) {
+                    clients.push_back(std::move(s));
+                    ++accepted_;
+                }
+            }
+            for (std::size_t i = 1; i < pfds.size(); ++i) {
+                if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+                    if (::recv(pfds[i].fd, buf, sizeof buf, 0) <= 0) clients[i - 1].reset();
+                }
+            }
+        }
+    }
+
+    etg::Socket listen_;
+    std::uint16_t port_ = 0;
+    std::atomic<bool> stop_{false};
+    std::atomic<int> accepted_{0};
+    std::thread thread_;
+};
+
+TEST(EndToEnd, NoAckModeStillWorksWithAckingCollector) {
+    // --no-ack: the gateway ignores ACKs; the graceful close must still let
+    // the collector read the whole stream.
+    RunningCollector col(etg::Proto::Tcp);
+    auto cfg = base_config(etg::Proto::Tcp, col.port());
+    cfg.ack = false;
+    cfg.rate_hz = 0;
+    cfg.max_readings = 50000;
+    cfg.overflow = etg::OverflowPolicy::Block;
+    auto gw = std::make_unique<etg::Gateway>(cfg);
+    run_to_completion(*gw);
+    ASSERT_TRUE(col.wait_records(50000));
+    EXPECT_EQ(col.stats().missing_frames, 0u);
+}
+
+TEST(EndToEnd, AckTimeoutReconnectsAndResendsUnackedFrames) {
+    SilentServer server;
+    auto cfg = base_config(etg::Proto::Tcp, server.port());
+    cfg.ack = true;
+    cfg.ack_timeout_ms = 200;
+    cfg.rate_hz = 0;
+    cfg.overflow = etg::OverflowPolicy::Block;
+    auto gw = std::make_unique<etg::Gateway>(cfg);
+    gw->start();
+
+    ASSERT_TRUE(wait_until([&] { return gw->stats().frames_retransmitted >= etg::kRetransmitFrames; }, 10000ms));
+    gw->stop(0);
+    const auto g = gw->stats();
+    // Without ACKs the window fills after 64 frames and sending pauses...
+    EXPECT_EQ(g.frames_sent, etg::kRetransmitFrames);
+    EXPECT_GE(g.window_full_stalls, 1u);
+    // ...then no ACK progress for 200 ms counts as a dead link: reconnect
+    // and resend the whole window.
+    EXPECT_GE(g.ack_timeouts, 1u);
+    EXPECT_GE(g.reconnects, 1u);
+    EXPECT_GE(server.accepted(), 2);
+    EXPECT_EQ(g.acks_received, 0u);
 }
 
 TEST(EndToEnd, BackpressureDropsNewestWhenLinkIsDown) {
