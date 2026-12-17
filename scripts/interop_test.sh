@@ -18,8 +18,10 @@ run_case() {
   python3 "$PY" --proto "$proto" --port "$port" --duration 20 --expect "$count" >"$TMP/col.json" 2>/dev/null &
   local col_pid=$!
   sleep 0.5
+  # --duration is a safety net: a hang shows up as a short count, not a CI
+  # job that sits until its timeout.
   "$GW" --proto "$proto" --port "$port" --count "$count" --rate 20000 --overflow block \
-        --heartbeat-ms 0 "$@" >"$TMP/gw.json" 2>/dev/null
+        --heartbeat-ms 0 --duration 60 "$@" >"$TMP/gw.json" 2>/dev/null
   # If faults dropped records, the collector will not reach --expect; stop it.
   sleep 0.5
   kill -TERM "$col_pid" 2>/dev/null || true
@@ -32,8 +34,12 @@ run_case() {
   got=$(field "$TMP/col.json" records)
   crc=$(field "$TMP/col.json" crc_errors)
   local want=$((sent - corrupt_recs))
-  if [[ "$got" -ne "$want" ]]; then
-    echo "FAIL $name: collector got $got records, expected $want"; exit 1
+  # Over TCP with ACKs, a corrupted *final* frame is resent intact after the
+  # ACK timeout, so up to one frame (64 records) more can arrive.
+  local max=$want
+  if [[ "$proto" == tcp && "$injected" -gt 0 ]]; then max=$((want + 64)); fi
+  if [[ "$got" -lt "$want" || "$got" -gt "$max" ]]; then
+    echo "FAIL $name: collector got $got records, expected $want..$max"; exit 1
   fi
   if [[ "$proto" == udp && "$crc" -ne "$injected" ]] || [[ "$proto" == tcp && "$crc" -lt "$injected" ]]; then
     echo "FAIL $name: crc_errors=$crc injected=$injected"; exit 1

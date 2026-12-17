@@ -58,6 +58,8 @@ private:
     std::thread thread_;
 };
 
+constexpr std::uint64_t proto_max_records() { return etg::proto::kMaxRecords; }
+
 etg::GatewayConfig base_config(etg::Proto proto, std::uint16_t port) {
     etg::GatewayConfig c;
     c.proto = proto;
@@ -192,9 +194,40 @@ TEST(EndToEnd, TcpStreamResyncsAfterCorruptFrames) {
     ASSERT_TRUE(col.wait_records(expected));
     std::this_thread::sleep_for(50ms);
     const auto c = col.stats();
-    EXPECT_EQ(c.records, expected);  // every good frame after a bad one is recovered
+    // Every good frame after a bad one is recovered. A corrupted frame is
+    // skipped by the cumulative ACK once a later frame arrives; only a
+    // corrupted *final* frame gets resent (after the ACK timeout), so at
+    // most one corrupted frame's records can come back.
+    EXPECT_GE(c.records, expected);
+    EXPECT_LE(c.records, expected + proto_max_records());
     EXPECT_GE(c.crc_errors, g.injected_corruptions);
     EXPECT_LE(c.missing_frames, g.injected_corruptions);
+}
+
+TEST(EndToEnd, CorruptedFinalFrameIsRecoveredByRetransmit) {
+    // Regression: the last frame of a run is corrupted on the wire. No later
+    // frame reveals the gap, so the collector never ACKs it; the ACK timeout
+    // must trigger a retransmit of the gateway's intact copy. (Fault
+    // injection used to corrupt the stored copy, so every resend failed the
+    // CRC too and the gateway never finished.)
+    RunningCollector col(etg::Proto::Tcp);
+    auto cfg = base_config(etg::Proto::Tcp, col.port());
+    cfg.rate_hz = 0;
+    cfg.max_readings = etg::proto::kMaxRecords;  // exactly one frame
+    cfg.inject_corrupt_rate = 1.0;
+    cfg.ack_timeout_ms = 200;
+    cfg.overflow = etg::OverflowPolicy::Block;
+    auto gw = std::make_unique<etg::Gateway>(cfg);
+    run_to_completion(*gw);
+
+    ASSERT_TRUE(col.wait_records(etg::proto::kMaxRecords, 5000ms));
+    const auto g = gw->stats();
+    const auto c = col.stats();
+    EXPECT_EQ(g.injected_corruptions, 1u);
+    EXPECT_GE(g.ack_timeouts, 1u);
+    EXPECT_GE(g.frames_retransmitted, 1u);
+    EXPECT_GE(c.crc_errors, 1u);
+    EXPECT_EQ(c.records, etg::proto::kMaxRecords);
 }
 
 TEST(EndToEnd, TcpReconnectsWhenCollectorComesUpLate) {
