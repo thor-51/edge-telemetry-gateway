@@ -62,6 +62,17 @@ public:
         return released;
     }
 
+    // The unacknowledged frame with this seq, or nullptr (already ACKed, or
+    // never sent). Linear scan: the window is small and this runs only when
+    // the collector NACKs a frame.
+    Slot* find(std::uint32_t seq) noexcept {
+        for (std::size_t i = 0; i < count_; ++i) {
+            Slot& s = at(i);
+            if (s.seq == seq) return &s;
+        }
+        return nullptr;
+    }
+
     // i = 0 is the oldest unacknowledged frame.
     Slot& at(std::size_t i) noexcept { return slots_[(head_ + i) % N]; }
     const Slot& at(std::size_t i) const noexcept { return slots_[(head_ + i) % N]; }

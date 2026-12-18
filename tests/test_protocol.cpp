@@ -98,6 +98,14 @@ TEST(Protocol, AckFrameRoundTrips) {
     EXPECT_EQ(out->header.session_id, 0xBEEF);
 }
 
+TEST(Protocol, NackFrameRoundTrips) {
+    const auto f = encode(77, {}, FrameType::Nack);
+    auto out = std::make_unique<DecodedFrame>();
+    ASSERT_EQ(decode_frame(f.data(), f.size(), *out), DecodeStatus::Ok);
+    EXPECT_EQ(out->header.type, FrameType::Nack);
+    EXPECT_EQ(out->header.seq, 77u);
+}
+
 TEST(Protocol, SeqBeforeHandlesWrapAround) {
     EXPECT_TRUE(seq_before(1, 2));
     EXPECT_FALSE(seq_before(2, 2));
@@ -149,7 +157,7 @@ TEST(Protocol, SpecificHeaderErrors) {
     EXPECT_EQ(decode_frame(bad.data(), bad.size(), *out), DecodeStatus::BadMagic);
     bad = good; bad[2] = 9;
     EXPECT_EQ(decode_frame(bad.data(), bad.size(), *out), DecodeStatus::BadVersion);
-    bad = good; bad[3] = 7;  // 1-3 are valid types
+    bad = good; bad[3] = 7;  // 1-4 are valid types
     EXPECT_EQ(decode_frame(bad.data(), bad.size(), *out), DecodeStatus::BadType);
     bad = good; bad[14] = 17;  // payload_len != count * 16
     EXPECT_EQ(decode_frame(bad.data(), bad.size(), *out), DecodeStatus::BadLength);
