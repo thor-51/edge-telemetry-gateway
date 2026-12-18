@@ -104,9 +104,12 @@ jobs:
 
   macos-arm64:
     name: macOS Apple silicon (${{ matrix.sanitizer || 'release' }})
-    # macos-15 runners are Apple silicon: real ARM hardware with ARM's weaker
-    # memory ordering, which QEMU on an x86 host does not reproduce.
-    runs-on: macos-15
+    # Apple silicon: real ARM hardware with ARM's weaker memory ordering,
+    # which QEMU on an x86 host does not reproduce. Pinned to macos-26 (the
+    # current image, and what macos-latest points to) rather than
+    # macos-latest, so an OS bump never changes results silently. macos-15
+    # jobs kept sitting queued until GitHub cancelled them at 15 minutes.
+    runs-on: macos-26
     timeout-minutes: 20
     # PRs only. Free macOS runners are scarce, and on pushes to main these
     # jobs repeatedly sat queued until GitHub cancelled them at 15 minutes,
