@@ -26,7 +26,7 @@ flowchart LR
 
 **Backpressure.** If the link is slow or down, the sender stops draining and the ring fills. The producer then applies `--overflow`: `drop` keeps sampling and counts what was lost, and `block` slows sampling to the link's pace. Both cases are tested with the link down.
 
-**Reliability.** TCP alone doesn't guarantee delivery to the application: when a collector dies, data already accepted by the kernel on either side is lost. So the collector sends back cumulative **ACKs**: small frames saying "I have everything before seq N". The gateway keeps every sent frame in a fixed **retransmit window** of 64 frames (about 67 KiB, no heap) until it is acknowledged.
+**Reliability.** TCP alone doesn't guarantee delivery to the application: when a collector dies, data already accepted by the kernel on either side is lost. So the collector sends back cumulative **ACKs**: small frames saying "I have everything before seq N". The gateway keeps every sent frame in a **retransmit window** until it is acknowledged. The window is 64 frames (about 66 KiB) by default, settable with `--window-frames` up to 4,096. Its memory is allocated once at startup and never on the send path.
 
 - **Reconnects.** When the connection breaks, the gateway reconnects with exponential backoff and ±20% jitter (100 ms up to 5 s), then resends everything still unacknowledged, in order.
 - **Duplicates.** The collector drops duplicates by `(device_id, session_id, seq)`.
@@ -107,7 +107,7 @@ cmake --build build-arm64 && ctest --test-dir build-arm64
 
 ## Testing
 
-There are 68 GoogleTest cases in two binaries, plus a cross-language interop script.
+There are 70 GoogleTest cases in two binaries, plus a cross-language interop script.
 
 | area | what is checked |
 |---|---|
@@ -180,7 +180,16 @@ With ACKs, at most one retransmit window (64 frames × 64 records = 4,096 record
 
 From 10 ms RTT up, the gateway runs at 85–97% of the theoretical limit. At 2 ms RTT, fixed overheads dominate: the proxy's 1 ms timer and one ACK per read. Without ACKs, the same runs reach 4.9–7.8M records/s, limited only by the proxy's 4 MB relay buffer, which confirms that the cap comes from the window.
 
-This is a deliberate trade-off. The window is a fixed 67 KiB, so the gateway's memory never grows with link latency, but over a 100 ms link it carries about 40k records/s. A deployment on a long link would size the window to its bandwidth × round-trip time. For example, 1M records/s at 100 ms RTT needs about 100,000 records, or about 1,560 frames (1.6 MiB).
+The window size is the lever, and `--window-frames` sets it at startup. Here's the same 100 ms round trip with different windows (`bench/run_window.py --windows`, Linux VM, 3 s per point):
+
+| window | memory | limit at 100 ms RTT | measured | % of limit | collector got all? |
+|---|---|---|---|---|---|
+| 64 frames (default) | 66 KiB | 40,960 records/s | 39,314 | 96% | yes |
+| 256 frames | 264 KiB | 163,840 | 155,718 | 95% | yes |
+| 1,024 frames | 1,056 KiB | 655,360 | 589,007 | 90% | yes |
+| 4,096 frames | 4,224 KiB | 2,621,440 | **2,512,468** | 96% | yes |
+
+Throughput scales with the window, at 90–96% of the theoretical limit, so a 4,096-frame window carries **64× more over a 100 ms link** than the default. The cost is memory: about 1 KiB per frame, all allocated when the gateway starts. That means the memory budget is known before the device ships, and it never grows with load or latency. To size it, use bandwidth × round-trip time. For example, 1M records/s at 100 ms needs about 100,000 records in flight, which is about 1,560 frames, or about 1.6 MiB.
 
 ### The ring buffer: polling policy matters more than lock-freedom
 
@@ -221,7 +230,7 @@ scripts/       interop_test.sh
 
 - **Delivery across a collector restart is at-least-once, not exactly-once.** Frames the old collector received but hadn't acknowledged yet are resent, so the new one can see up to a window's worth of records again. Exactly-once would need the collector to persist its per-session sequence state, for example next to wherever it stores the data.
 - **NACKs are C++-collector only.** The Python reference collector sends cumulative ACKs but not NACKs, so with it a corrupted frame over TCP is counted as missing rather than resent. A corrupted *final* frame has no later frame to reveal the gap, so even with NACKs it waits for the 2 s ACK timeout before it is resent.
-- **The window is fixed at compile time.** 64 frames means at most 4,096 records per round trip: measured at 39,791 records/s over a 100 ms RTT (see Results). Making the window size a build-time or start-up option, bounded by a memory budget, would let a deployment match it to its link.
+- **The window size isn't automatic.** `--window-frames` is set by hand for the link it will run on. Adapting it to the measured round-trip time at run time, the way TCP grows its congestion window, would remove that step, within a fixed memory ceiling.
 - **Weak memory ordering is tested on real ARM on every PR.** QEMU user mode on an x86 host doesn't model ARM's weaker memory ordering, so every PR also runs the full suite, including the ring buffer's two-thread stress tests and ThreadSanitizer, natively on ARM64 Linux. Apple silicon is covered by the weekly macOS workflow and by native runs on an Apple M4. What's still missing is an embedded-class ARM board, such as a Raspberry Pi or a Snapdragon dev kit, where cache sizes and core counts are closer to a real edge device.
 - **The chaos proxy works above TCP.** It delays, aborts and drops at the application level, which is what the ACK window has to handle. It doesn't reproduce packet-level loss inside a TCP connection, which the kernel's own retransmission hides from the application anyway. Kernel-level emulation (`tc netem`) needs a kernel module and root, and wasn't available in every test environment.
 - Stretch goals: an MQTT bridge on the collector, TLS for the TCP link, and NACKs in the Python collector.
