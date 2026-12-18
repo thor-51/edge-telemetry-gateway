@@ -56,4 +56,3 @@ jobs:
       - name: Interop test (C++ gateway -> Python collector)
         if: matrix.sanitizer == ''
         run: scripts/interop_test.sh build
-
