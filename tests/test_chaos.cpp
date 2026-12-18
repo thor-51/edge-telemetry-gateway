@@ -55,4 +55,79 @@ TEST(Chaos, ProxyWithNoFaultsIsTransparentOverUdp) {
     EXPECT_EQ(proxy.stats().udp_dropped, 0u);
 }
 
+// Gateway -> proxy (resetting every ~200 ms) -> collector, at 50k records/s.
+struct ResetRun {
+    etg::GatewayStats gw;
+    etg::CollectorStats col;
+    etg::ChaosStats proxy;
+};
+
+ResetRun run_with_resets(bool ack) {
+    RunningCollector col(etg::Proto::Tcp);
+    auto pc = proxy_to(etg::Proto::Tcp, col.port());
+    pc.reset_every_ms = 200;
+    pc.seed = 7;
+    RunningProxy proxy(pc);
+    auto cfg = base_config(etg::Proto::Tcp, proxy.port());
+    cfg.ack = ack;
+    cfg.rate_hz = 50000;
+    cfg.max_readings = 100000;  // ~2 s, so ~10 resets
+    cfg.overflow = etg::OverflowPolicy::Block;
+    cfg.backoff_initial_ms = 10;
+    cfg.backoff_max_ms = 50;
+    auto gw = std::make_unique<etg::Gateway>(cfg);
+    run_to_completion(*gw);
+    std::this_thread::sleep_for(200ms);  // let the last bytes through
+    return {gw->stats(), col.stats(), proxy.stats()};
+}
+
+TEST(Chaos, AcksDeliverEveryRecordExactlyOnceDespiteRepeatedResets) {
+    const ResetRun r = run_with_resets(true);
+    ASSERT_GE(r.proxy.resets, 3u) << "the proxy should have aborted several connections";
+    EXPECT_GE(r.gw.reconnects, 3u);
+    // Each abort kills data in flight; the gateway resends whatever was not
+    // ACKed on the new connection, and the collector drops the duplicates.
+    EXPECT_EQ(r.col.records, 100000u);
+    EXPECT_EQ(r.col.missing_frames, 0u);
+    EXPECT_GT(r.gw.frames_retransmitted, 0u);
+    RecordProperty("resets", std::to_string(r.proxy.resets));
+    RecordProperty("frames_retransmitted", std::to_string(r.gw.frames_retransmitted));
+    RecordProperty("duplicates_dropped", std::to_string(r.col.duplicate_frames));
+}
+
+TEST(Chaos, WithoutAcksResetsLoseData) {
+    const ResetRun r = run_with_resets(false);
+    ASSERT_GE(r.proxy.resets, 3u);
+    // Same faults, no ACKs: frames in flight at each abort are gone, and the
+    // collector can only count them.
+    EXPECT_LT(r.col.records, 100000u);
+    EXPECT_GT(r.col.missing_frames, 0u);
+    RecordProperty("records_lost", std::to_string(100000 - r.col.records));
+}
+
+TEST(Chaos, UdpLossOnThePathShowsUpAsSequenceGaps) {
+    RunningCollector col(etg::Proto::Udp);
+    auto pc = proxy_to(etg::Proto::Udp, col.port());
+    pc.udp_drop_rate = 0.10;
+    RunningProxy proxy(pc);
+    auto cfg = base_config(etg::Proto::Udp, proxy.port());
+    cfg.rate_hz = 20000;
+    cfg.max_readings = 10000;
+    cfg.batch_size = 16;
+    cfg.overflow = etg::OverflowPolicy::Block;
+    auto gw = std::make_unique<etg::Gateway>(cfg);
+    run_to_completion(*gw);
+    std::this_thread::sleep_for(200ms);
+
+    const auto p = proxy.stats();
+    const auto c = col.stats();
+    ASSERT_GT(p.udp_dropped, 0u);
+    // Every datagram dropped on the path is a gap the collector sees, except
+    // drops at the very end of the stream, which no later seq reveals.
+    EXPECT_LE(c.missing_frames, p.udp_dropped);
+    EXPECT_GE(c.missing_frames + 2, p.udp_dropped);
+    EXPECT_EQ(c.frames_ok, p.udp_forwarded);
+    EXPECT_LT(c.records, gw->stats().records_sent);
+}
+
 }  // namespace
