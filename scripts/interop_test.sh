@@ -33,18 +33,20 @@ run_case() {
   injected=$(field "$TMP/gw.json" injected_corruptions)
   got=$(field "$TMP/col.json" records)
   crc=$(field "$TMP/col.json" crc_errors)
-  local want=$((sent - corrupt_recs))
-  # Over TCP with ACKs, a corrupted *final* frame is resent intact after the
-  # ACK timeout, so up to one frame (64 records) more can arrive.
-  local max=$want
-  if [[ "$proto" == tcp && "$injected" -gt 0 ]]; then max=$((want + 64)); fi
-  if [[ "$got" -lt "$want" || "$got" -gt "$max" ]]; then
-    echo "FAIL $name: collector got $got records, expected $want..$max"; exit 1
+  # TCP: the collector NACKs each frame the CRC rejects and the gateway
+  # resends it (a corrupted final frame via the ACK timeout), so every record
+  # must arrive. UDP never resends, so corrupted frames stay lost.
+  local want=$sent
+  if [[ "$proto" == udp ]]; then want=$((sent - corrupt_recs)); fi
+  if [[ "$got" -ne "$want" ]]; then
+    echo "FAIL $name: collector got $got records, expected $want"; exit 1
   fi
   if [[ "$proto" == udp && "$crc" -ne "$injected" ]] || [[ "$proto" == tcp && "$crc" -lt "$injected" ]]; then
     echo "FAIL $name: crc_errors=$crc injected=$injected"; exit 1
   fi
-  echo "ok   $name: records=$got crc_errors=$crc (injected $injected)"
+  local nack_resends
+  nack_resends=$(field "$TMP/gw.json" nack_resends)
+  echo "ok   $name: records=$got crc_errors=$crc (injected $injected) nack_resends=$nack_resends"
 }
 
 run_case tcp-clean     tcp 19101 20000
