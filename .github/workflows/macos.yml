@@ -1,0 +1,59 @@
+name: macOS Apple silicon
+
+# The full test suite on real ARM hardware (Apple silicon), with and
+# without ThreadSanitizer.
+#
+# Why this isn't in ci.yml: GitHub's free macOS arm64 runners are capacity
+# constrained. On pull requests these jobs were repeatedly cancelled after 15
+# minutes in the queue without ever starting ("The job was not acquired by
+# Runner of type hosted even after multiple attempts. Due to capacity
+# constraints, jobs targeting macOS arm64 runners may experience longer queue
+# times."), which blocked merges for reasons unrelated to the code. Every PR
+# still gets aarch64 coverage from the QEMU job in ci.yml; this workflow adds
+# real-hardware runs off the critical path.
+#
+# Runs weekly, at an off-peak time, and on demand:
+#   gh workflow run macos.yml
+# (GitHub disables scheduled workflows in a public repository after 60 days
+# without any repository activity.)
+
+on:
+  schedule:
+    - cron: "37 21 * * 0"   # Sundays 21:37 UTC
+  workflow_dispatch:
+
+jobs:
+  macos-arm64:
+    name: macOS Apple silicon (${{ matrix.sanitizer || 'release' }})
+    # Apple silicon: real ARM hardware with ARM's weaker memory ordering,
+    # which QEMU on an x86 host does not reproduce. Pinned to macos-26 (the
+    # current image, and what macos-latest points to) rather than
+    # macos-latest, so an OS bump never changes results silently.
+    runs-on: macos-26
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: ["", thread]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: brew install ninja
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=${{ matrix.sanitizer && 'Debug' || 'Release' }}
+          -DETG_SANITIZER=${{ matrix.sanitizer }} -DETG_WERROR=ON -DETG_BUILD_BENCH=OFF
+      - name: Build
+        run: cmake --build build
+      - name: Tests (x3)
+        env:
+          TSAN_OPTIONS: halt_on_error=1
+        run: |
+          for i in 1 2 3; do
+            ctest --test-dir build --output-on-failure -j3
+          done
+      - name: Interop test (C++ gateway -> Python collector)
+        if: matrix.sanitizer == ''
+        run: scripts/interop_test.sh build
+
