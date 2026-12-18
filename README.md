@@ -30,6 +30,7 @@ flowchart LR
 
 - **Reconnects.** When the connection breaks, the gateway reconnects with exponential backoff and ±20% jitter (100 ms up to 5 s), then resends everything still unacknowledged, in order.
 - **Duplicates.** The collector drops duplicates by `(device_id, session_id, seq)`.
+- **Corrupt frames.** A frame rejected by the CRC shows up as a sequence gap when the next frame arrives. The collector keeps its cumulative ACK at the gap and sends a **NACK** for that sequence number, and the gateway resends just that frame from its window. Frames after the gap are processed immediately. If more than 256 frames pile up past an unfilled gap, for example with a gateway running `--no-ack`, the collector gives up on it, so its memory stays bounded.
 - **Backpressure.** A full window pauses sending, and the pressure reaches the ring buffer and the overflow policy.
 - **Stuck collectors.** If a collector stays connected but stops acknowledging for 2 s, the gateway treats the link as dead, reconnects and resends.
 - **Graceful close.** The gateway half-closes and drains the socket before closing it. Otherwise unread ACKs would make the kernel send a RST, and a RST makes the collector discard data it has received but not yet read.
@@ -45,10 +46,10 @@ All fields are little-endian and written byte by byte. There is no struct castin
 |---|---|---|---|---|---|---|
 | 0 | 2 | magic `0x4754` | | 0 | 8 | timestamp_us |
 | 2 | 1 | version = 1 | | 8 | 4 | value (float32) |
-| 3 | 1 | type (1 data, 2 heartbeat, 3 ack) | | 12 | 2 | sensor_id |
+| 3 | 1 | type (1 data, 2 heartbeat, 3 ack, 4 nack) | | 12 | 2 | sensor_id |
 | 4 | 2 | device_id | | 14 | 1 | kind |
 | 6 | 2 | session_id | | 15 | 1 | reserved |
-| 8 | 4 | seq (in an ACK: next seq expected) | | | | |
+| 8 | 4 | seq (ACK: next seq expected; NACK: seq to resend) | | | | |
 | 12 | 2 | record_count | | | | |
 | 14 | 2 | payload_len (= count × 16) | | | | |
 
@@ -106,7 +107,7 @@ cmake --build build-arm64 && ctest --test-dir build-arm64
 
 ## Testing
 
-There are 64 GoogleTest cases in two binaries, plus a cross-language interop script.
+There are 68 GoogleTest cases in two binaries, plus a cross-language interop script.
 
 | area | what is checked |
 |---|---|
@@ -115,9 +116,9 @@ There are 64 GoogleTest cases in two binaries, plus a cross-language interop scr
 | Protocol | Round trip for every batch size from 0 to 64 (floats bit-exact); every truncation reports `NeedMore`; **all 288 single-bit flips of a frame are rejected**; each header error is distinguished. |
 | Stream decoder | Correct frames for read sizes from 1 byte to 100 KB; skips leading garbage; resyncs after a corrupt frame; 200 KB of random noise (with planted magic bytes) yields zero false frames; a fake header at the end of the stream can't hide the real frames behind it. |
 | Retransmit window | Cumulative ACKs release older frames, stale and duplicate ACKs release nothing, slots are reused across wrap-around, and sequence numbers compare correctly across the 32-bit wrap. |
-| End to end | Real gateway and collector over loopback. TCP delivers 50,000 of 50,000 records exactly once. Injected UDP drops show up as sequence gaps. Injected corruption is caught by the CRC (UDP: exact count). The TCP stream resyncs and recovers every good frame. The gateway reconnects when the collector starts late. **A collector restart mid-stream loses no records.** Against a server that reads but never ACKs, the window fills at 64 frames, the ACK timeout fires, and the gateway reconnects and resends the window. With the link down, the gateway drops or blocks as configured. |
+| End to end | Real gateway and collector over loopback. TCP delivers 50,000 of 50,000 records exactly once. Injected UDP drops show up as sequence gaps. Injected corruption is caught by the CRC (UDP: exact count). **Over TCP, corrupted frames are recovered by NACK: 20,000 of 20,000 records with 5% of frames corrupted** (29 corrupted, 29 resent), while `--no-ack` keeps skipping and counting them. The gateway reconnects when the collector starts late. **A collector restart mid-stream loses no records.** Against a server that reads but never ACKs, the window fills at 64 frames, the ACK timeout fires, and the gateway reconnects and resends the window. With the link down, the gateway drops or blocks as configured. |
 | No allocation | Replaces global `operator new` with a counting version and asserts **zero heap allocations** during ring operations, encode/decode, and 500 ms of the full running pipeline (producer, sender, UDP and collector threads). |
-| Chaos | Gateway and collector with `etg-chaos-proxy` between them. With no faults, the proxy is transparent. **Connections aborted every ~200 ms at 50k records/s: with ACKs, 100,000 of 100,000 records arrive exactly once** (9 resets, 9 frames resent). Without ACKs, the same run loses 576 records, one frame in flight per reset. UDP datagrams dropped on the path show up as collector sequence gaps one for one. With 25 ms each way, throughput stays under one window per round trip. |
+| Chaos | Gateway and collector with `etg-chaos-proxy` between them. With no faults, the proxy is transparent. **Connections aborted every ~200 ms at 50k records/s: with ACKs, 100,000 of 100,000 records arrive exactly once** (9 resets, 9 frames resent). Without ACKs, the same run loses 576 records, one frame in flight per reset. UDP datagrams dropped on the path show up as collector sequence gaps one for one. **Resets and 3% corruption together: 100,000 of 100,000 records exactly once** (9 resets, 51 frames resent by NACK, 18 by the window). With 25 ms each way, throughput stays under one window per round trip. |
 | Interop | `scripts/interop_test.sh` runs the C++ gateway against the Python collector, written separately from the spec, with and without injected corruption. |
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on every pull request and on `main`: gcc and clang with `-Werror`, ASan+UBSan and TSan (3 runs each to catch flaky races), valgrind memcheck, the aarch64 cross-build with tests under QEMU, the full suite with and without TSan **natively on ARM64 Linux** (GitHub's `ubuntu-24.04-arm` runners), and the interop test. It also runs the benchmark and posts the results to the job summary. Branch protection requires all of these, except the benchmark, to pass before anything merges into `main`.
@@ -219,11 +220,11 @@ scripts/       interop_test.sh
 ## Known limitations and next steps
 
 - **Delivery across a collector restart is at-least-once, not exactly-once.** Frames the old collector received but hadn't acknowledged yet are resent, so the new one can see up to a window's worth of records again. Exactly-once would need the collector to persist its per-session sequence state, for example next to wherever it stores the data.
-- **A corrupt frame over TCP is skipped, not recovered.** The collector's cumulative ACK moves past a sequence gap, so a frame rejected by the CRC is counted as missing rather than resent. TCP's own checksum makes this rare in practice. Selective NACKs would close the gap.
+- **NACKs are C++-collector only.** The Python reference collector sends cumulative ACKs but not NACKs, so with it a corrupted frame over TCP is counted as missing rather than resent. A corrupted *final* frame has no later frame to reveal the gap, so even with NACKs it waits for the 2 s ACK timeout before it is resent.
 - **The window is fixed at compile time.** 64 frames means at most 4,096 records per round trip: measured at 39,791 records/s over a 100 ms RTT (see Results). Making the window size a build-time or start-up option, bounded by a memory budget, would let a deployment match it to its link.
 - **Weak memory ordering is tested on real ARM on every PR.** QEMU user mode on an x86 host doesn't model ARM's weaker memory ordering, so every PR also runs the full suite, including the ring buffer's two-thread stress tests and ThreadSanitizer, natively on ARM64 Linux. Apple silicon is covered by the weekly macOS workflow and by native runs on an Apple M4. What's still missing is an embedded-class ARM board, such as a Raspberry Pi or a Snapdragon dev kit, where cache sizes and core counts are closer to a real edge device.
 - **The chaos proxy works above TCP.** It delays, aborts and drops at the application level, which is what the ACK window has to handle. It doesn't reproduce packet-level loss inside a TCP connection, which the kernel's own retransmission hides from the application anyway. Kernel-level emulation (`tc netem`) needs a kernel module and root, and wasn't available in every test environment.
-- Stretch goals: an MQTT bridge on the collector, TLS for the TCP link, and selective NACKs so a frame rejected by the CRC is resent rather than skipped.
+- Stretch goals: an MQTT bridge on the collector, TLS for the TCP link, and NACKs in the Python collector.
 
 ## License
 
