@@ -130,4 +130,34 @@ TEST(Chaos, UdpLossOnThePathShowsUpAsSequenceGaps) {
     EXPECT_LT(c.records, gw->stats().records_sent);
 }
 
+TEST(Chaos, RetransmitWindowCapsThroughputAtOneWindowPerRoundTrip) {
+    // With 25 ms added each way, a round trip takes at least 50 ms. The
+    // gateway may have at most one window (64 frames x 64 records) unACKed,
+    // so it cannot send more than 4,096 records per 50 ms, however fast
+    // the producer is: the bandwidth-delay product, enforced by the window.
+    RunningCollector col(etg::Proto::Tcp);
+    auto pc = proxy_to(etg::Proto::Tcp, col.port());
+    pc.delay_ms = 25;
+    RunningProxy proxy(pc);
+    auto cfg = base_config(etg::Proto::Tcp, proxy.port());
+    cfg.rate_hz = 0;
+    cfg.overflow = etg::OverflowPolicy::Block;
+    auto gw = std::make_unique<etg::Gateway>(cfg);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    gw->start();
+    std::this_thread::sleep_for(1500ms);
+    const auto g = gw->stats();
+    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    gw->stop(0);
+
+    const double window_records = static_cast<double>(etg::kRetransmitFrames * etg::proto::kMaxRecords);
+    const double max_records = window_records * (elapsed / 0.050 + 1.0);  // +1: the first window is free
+    EXPECT_LE(static_cast<double>(g.records_sent), max_records);
+    EXPECT_GT(g.window_full_stalls, 0u) << "the window, not the producer, should be the limit";
+    EXPECT_EQ(g.ack_timeouts, 0u);
+    EXPECT_GT(g.records_sent, 0u);
+    RecordProperty("records_per_s", std::to_string(static_cast<long long>(g.records_sent / elapsed)));
+}
+
 }  // namespace
