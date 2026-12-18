@@ -26,14 +26,33 @@ HEADER = struct.Struct("<HBBHHIHH")   # magic ver type device session seq count 
 RECORD = struct.Struct("<QfHBB")      # timestamp_us value sensor_id kind reserved
 HEADER_SIZE, RECORD_SIZE, TRAILER_SIZE = 16, 16, 4
 MAX_RECORDS = 64
-TYPE_DATA, TYPE_HEARTBEAT, TYPE_ACK = 1, 2, 3
+TYPE_DATA, TYPE_HEARTBEAT, TYPE_ACK, TYPE_NACK = 1, 2, 3, 4
 MAGIC_BYTES = struct.pack("<H", MAGIC)
 
 assert HEADER.size == HEADER_SIZE and RECORD.size == RECORD_SIZE
 
 
+def seq_before(a: int, b: int) -> bool:
+    """True if seq a comes before seq b, allowing for 32-bit wrap-around."""
+    return 0 < ((b - a) & 0xFFFFFFFF) < 0x80000000
+
+
+class Session:
+    """Sequence tracking for one (device, session)."""
+
+    def __init__(self, first_seq: int) -> None:
+        self.expected = (first_seq + 1) & 0xFFFFFFFF  # lowest seq not yet received
+        self.max_seen = first_seq                     # highest seq received
+        self.ahead: set[int] = set()                  # TCP: received past a gap
+
+    def open_gaps(self) -> int:
+        if seq_before(self.max_seen, self.expected):
+            return 0
+        return ((self.max_seen - self.expected) & 0xFFFFFFFF) + 1 - len(self.ahead)
+
+
 class Stats:
-    def __init__(self) -> None:
+    def __init__(self, max_ahead: int = 4 * 4096) -> None:
         self.connections = 0
         self.bytes_received = 0
         self.frames_ok = 0
@@ -42,28 +61,67 @@ class Stats:
         self.crc_errors = 0
         self.header_errors = 0
         self.duplicate_frames = 0
-        self.missing_frames = 0
+        self.skipped_frames = 0  # gaps given up on (UDP, or too much past a TCP gap)
         self.acks_sent = 0
-        self.expected: dict[tuple[int, int], int] = {}
+        self.nacks_sent = 0
+        self.gaps_filled = 0
+        self.max_ahead = max_ahead
+        self.sessions: dict[tuple[int, int], Session] = {}
         self.kinds: dict[int, int] = {}
 
-    def on_frame(self, device: int, session: int, seq: int, ftype: int, payload: bytes) -> tuple[int, int]:
-        """Records one frame and returns its (device, session) key."""
+    @property
+    def missing_frames(self) -> int:
+        """Gaps given up on plus gaps still open."""
+        return self.skipped_frames + sum(s.open_gaps() for s in self.sessions.values())
+
+    def on_frame(self, device: int, session: int, seq: int, ftype: int, payload: bytes,
+                 hold_gaps: bool = False, nacks: list[int] | None = None) -> tuple[int, int]:
+        """Records one frame and returns its (device, session) key.
+
+        Same rules as the C++ collector: with hold_gaps (TCP) a gap is held
+        open, its missing seqs are appended to `nacks`, and the cumulative
+        ACK stays at the gap until the frame arrives. Without it (UDP,
+        which never resends) a gap is skipped at once.
+        """
         key = (device, session)
-        if key not in self.expected:
-            self.missing_frames += seq
-            self.expected[key] = seq + 1
+        st = self.sessions.get(key)
+        if st is None:
+            # Sessions start at seq 0; earlier frames are not coming here.
+            self.skipped_frames += seq
+            self.sessions[key] = Session(seq)
+        elif seq_before(seq, st.expected) or seq in st.ahead:
+            self.duplicate_frames += 1
+            return key
+        elif not hold_gaps:
+            self.skipped_frames += (seq - st.expected) & 0xFFFFFFFF
+            st.expected = (seq + 1) & 0xFFFFFFFF
+            if seq_before(st.max_seen, seq):
+                st.max_seen = seq
         else:
-            exp = self.expected[key]
-            diff = (seq - exp) & 0xFFFFFFFF
-            if diff == 0:
-                self.expected[key] = exp + 1
-            elif diff < 0x80000000:
-                self.missing_frames += diff
-                self.expected[key] = seq + 1
+            if seq != st.expected:
+                if seq_before(seq, st.max_seen):
+                    self.gaps_filled += 1  # a NACKed frame arrived
+                st.ahead.add(seq)
             else:
-                self.duplicate_frames += 1
-                return key
+                if st.ahead:
+                    self.gaps_filled += 1
+                st.expected = (st.expected + 1) & 0xFFFFFFFF
+                while st.expected in st.ahead:
+                    st.ahead.discard(st.expected)
+                    st.expected = (st.expected + 1) & 0xFFFFFFFF
+            if seq_before(st.max_seen, seq):
+                if nacks is not None:
+                    m = (st.max_seen + 1) & 0xFFFFFFFF
+                    while m != seq and len(nacks) < 64:
+                        nacks.append(m)
+                        m = (m + 1) & 0xFFFFFFFF
+                st.max_seen = seq
+            while len(st.ahead) > self.max_ahead:  # give up on the oldest gap
+                self.skipped_frames += 1
+                st.expected = (st.expected + 1) & 0xFFFFFFFF
+                while st.expected in st.ahead:
+                    st.ahead.discard(st.expected)
+                    st.expected = (st.expected + 1) & 0xFFFFFFFF
         if ftype == TYPE_HEARTBEAT:
             self.heartbeats += 1
             return key
@@ -74,10 +132,14 @@ class Stats:
         return key
 
 
-def make_ack(device: int, session: int, next_seq: int) -> bytes:
-    """ACK frame: header only, seq = next sequence number expected."""
-    head = HEADER.pack(MAGIC, VERSION, TYPE_ACK, device, session, next_seq & 0xFFFFFFFF, 0, 0)
+def make_control(ftype: int, device: int, session: int, seq: int) -> bytes:
+    """Header-only control frame. ACK: seq = next expected. NACK: seq to resend."""
+    head = HEADER.pack(MAGIC, VERSION, ftype, device, session, seq & 0xFFFFFFFF, 0, 0)
     return head + struct.pack("<I", zlib.crc32(head))
+
+
+def make_ack(device: int, session: int, next_seq: int) -> bytes:
+    return make_control(TYPE_ACK, device, session, next_seq)
 
 
 def try_decode(buf: bytes | bytearray, start: int = 0):
@@ -100,8 +162,9 @@ def try_decode(buf: bytes | bytearray, start: int = 0):
     return "ok", total, (device, session, seq, ftype, body[HEADER_SIZE:])
 
 
-def drain_stream(buf: bytearray, stats: Stats):
-    """Decodes every complete frame in buf, resyncing past corrupt bytes.
+def drain_stream(buf: bytearray, stats: Stats, nacks: list[int] | None = None):
+    """Decodes every complete frame in buf (a TCP stream), resyncing past
+    corrupt bytes. Missing seqs found along the way are appended to nacks.
     Returns the key of the last frame decoded, or None."""
     pos = 0
     last_key = None
@@ -116,7 +179,7 @@ def drain_stream(buf: bytearray, stats: Stats):
             pos = idx
             break
         if status == "ok":
-            last_key = stats.on_frame(*fields)
+            last_key = stats.on_frame(*fields, hold_gaps=True, nacks=nacks)
             pos = idx + total
             continue
         if status == "crc":
@@ -195,13 +258,18 @@ def serve(args: argparse.Namespace) -> Stats:
                     continue
                 stats.bytes_received += len(data)
                 buffers[conn] += data
-                key = drain_stream(buffers[conn], stats)
+                nacks: list[int] = []
+                key = drain_stream(buffers[conn], stats, nacks)
                 if key is not None:
+                    # Ask for each newly missing frame, then one cumulative ACK.
                     try:
-                        conn.send(make_ack(*key, stats.expected[key]))
+                        for m in nacks:
+                            conn.send(make_control(TYPE_NACK, *key, m))
+                            stats.nacks_sent += 1
+                        conn.send(make_ack(*key, stats.sessions[key].expected))
                         stats.acks_sent += 1
                     except (BlockingIOError, ConnectionError):
-                        pass  # the next batch carries a newer ACK
+                        pass  # a newer ACK follows; a lost NACK is covered by the gateway's ACK timeout
     return stats
 
 
@@ -220,7 +288,7 @@ def main() -> int:
         "bytes_received": s.bytes_received, "frames_ok": s.frames_ok, "records": s.records,
         "heartbeats": s.heartbeats, "crc_errors": s.crc_errors, "header_errors": s.header_errors,
         "duplicate_frames": s.duplicate_frames, "missing_frames": s.missing_frames,
-        "acks_sent": s.acks_sent,
+        "acks_sent": s.acks_sent, "nacks_sent": s.nacks_sent, "gaps_filled": s.gaps_filled,
         "records_by_kind": {str(k): v for k, v in sorted(s.kinds.items())},
     }), flush=True)
     return 0
