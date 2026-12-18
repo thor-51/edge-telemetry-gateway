@@ -39,6 +39,8 @@ void usage() {
                  "  --ack / --no-ack    TCP: keep frames until the collector ACKs them,\n"
                  "                      resend after reconnect (default on)\n"
                  "  --ack-timeout-ms MS reconnect if no ACK progress for MS (default 2000)\n"
+                 "  --window-frames N   ACK window, 1-4096 frames (~1 KiB each); caps\n"
+                 "                      throughput at N x 64 records per round trip (default 64)\n"
                  "  --drop-rate F       inject: fraction of frames not sent (default 0)\n"
                  "  --corrupt-rate F    inject: fraction of frames with a flipped bit (default 0)\n"
                  "  --stats-interval S  print progress to stderr every S seconds, 0 = off (default 0)\n");
@@ -54,7 +56,7 @@ void print_stats_json(const etg::Gateway& gw, double elapsed_s) {
         "\"injected_corrupt_records\":%llu,\"ring_high_water\":%zu,\"ring_capacity\":%zu,"
         "\"max_rss_kib\":%llu,\"anon_rss_kib\":%llu,\"ack\":%s,\"acks_received\":%llu,"
         "\"frames_retransmitted\":%llu,\"ack_timeouts\":%llu,\"window_full_stalls\":%llu,"
-        "\"nack_resends\":%llu}\n",
+        "\"nack_resends\":%llu,\"window_frames\":%zu,\"window_kib\":%zu}\n",
         etg::to_string(gw.config().proto), elapsed_s, static_cast<unsigned long long>(s.produced),
         static_cast<unsigned long long>(s.dropped_overflow), static_cast<unsigned long long>(s.frames_sent),
         static_cast<unsigned long long>(s.records_sent), static_cast<unsigned long long>(s.bytes_sent),
@@ -68,7 +70,8 @@ void print_stats_json(const etg::Gateway& gw, double elapsed_s) {
         static_cast<unsigned long long>(etg::anon_rss_kib()), gw.config().ack ? "true" : "false",
         static_cast<unsigned long long>(s.acks_received), static_cast<unsigned long long>(s.frames_retransmitted),
         static_cast<unsigned long long>(s.ack_timeouts), static_cast<unsigned long long>(s.window_full_stalls),
-        static_cast<unsigned long long>(s.nack_resends));
+        static_cast<unsigned long long>(s.nack_resends), gw.config().window_frames,
+        gw.config().window_frames * etg::RetransmitWindow::bytes_per_frame() / 1024);
     std::fflush(stdout);
 }
 
@@ -109,6 +112,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--ack") cfg.ack = true;
         else if (a == "--no-ack") cfg.ack = false;
+        else if (a == "--window-frames") cfg.window_frames = static_cast<std::size_t>(std::atoi(val()));
         else if (a == "--ack-timeout-ms") cfg.ack_timeout_ms = static_cast<std::uint32_t>(std::atoi(val()));
         else if (a == "--drop-rate") cfg.inject_drop_rate = std::atof(val());
         else if (a == "--corrupt-rate") cfg.inject_corrupt_rate = std::atof(val());
@@ -123,9 +127,10 @@ int main(int argc, char** argv) {
     // The gateway holds the ring buffer inline (128 KiB), so it goes on the
     // heap once at startup rather than on main's stack.
     auto gw = std::make_unique<etg::Gateway>(cfg);
-    std::fprintf(stderr, "etg-gateway: device=%u session=%u %s://%s:%u rate=%u/s\n",
+    std::fprintf(stderr, "etg-gateway: device=%u session=%u %s://%s:%u rate=%u/s window=%zu frames (%zu KiB)\n",
                  gw->config().device_id, gw->config().session_id, etg::to_string(cfg.proto),
-                 cfg.host.c_str(), cfg.port, cfg.rate_hz);
+                 cfg.host.c_str(), cfg.port, cfg.rate_hz, gw->config().window_frames,
+                 gw->config().window_frames * etg::RetransmitWindow::bytes_per_frame() / 1024);
 
     const auto t0 = std::chrono::steady_clock::now();
     auto last_report = t0;

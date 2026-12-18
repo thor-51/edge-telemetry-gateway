@@ -23,6 +23,10 @@ struct CollectorConfig {
     Proto proto = Proto::Tcp;
     std::string bind = "127.0.0.1";
     std::uint16_t port = 9000;  // 0 = pick an ephemeral port (tests)
+    // TCP: most frames remembered past an unfilled gap before giving up on
+    // it. Must exceed the largest gateway window in use (a gateway never has
+    // more than one window unACKed); the default covers the 4096-frame max.
+    std::size_t max_ahead = 4 * 4096;
 };
 
 struct LatencySummary {
@@ -91,10 +95,7 @@ private:
         std::unordered_set<std::uint32_t> ahead;
     };
 
-    // Most frames remembered past a gap. The gateway never has more than one
-    // window (64 frames) unACKed, so a gap that leaves 4 windows' worth past
-    // it will not be filled (e.g. a gateway running --no-ack): give up on it.
-    static constexpr std::size_t kMaxAhead = 256;
+
 
     void run_tcp(const std::atomic<bool>& stop, std::uint64_t expect, std::uint64_t deadline_us);
     void run_udp(const std::atomic<bool>& stop, std::uint64_t expect, std::uint64_t deadline_us);

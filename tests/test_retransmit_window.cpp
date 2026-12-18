@@ -7,7 +7,7 @@
 
 namespace {
 
-using Window = etg::RetransmitWindowN<4>;
+using Window = etg::RetransmitWindow;
 
 void push(Window& w, std::uint32_t seq) {
     const std::uint8_t bytes[3] = {static_cast<std::uint8_t>(seq), 0xAB, 0xCD};
@@ -15,7 +15,7 @@ void push(Window& w, std::uint32_t seq) {
 }
 
 TEST(RetransmitWindow, FillsToCapacity) {
-    auto w = std::make_unique<Window>();
+    auto w = std::make_unique<Window>(4);
     EXPECT_TRUE(w->empty());
     for (std::uint32_t s = 0; s < 4; ++s) push(*w, s);
     EXPECT_TRUE(w->full());
@@ -27,7 +27,7 @@ TEST(RetransmitWindow, FillsToCapacity) {
 }
 
 TEST(RetransmitWindow, CumulativeAckReleasesOlderFrames) {
-    auto w = std::make_unique<Window>();
+    auto w = std::make_unique<Window>(4);
     for (std::uint32_t s = 10; s < 14; ++s) push(*w, s);
     EXPECT_EQ(w->ack(12), 2u);  // releases 10 and 11
     EXPECT_EQ(w->size(), 2u);
@@ -39,7 +39,7 @@ TEST(RetransmitWindow, CumulativeAckReleasesOlderFrames) {
 }
 
 TEST(RetransmitWindow, ReusesSlotsAfterWrap) {
-    auto w = std::make_unique<Window>();
+    auto w = std::make_unique<Window>(4);
     std::uint32_t next = 0;
     for (int round = 0; round < 10; ++round) {
         while (!w->full()) push(*w, next++);
@@ -49,7 +49,7 @@ TEST(RetransmitWindow, ReusesSlotsAfterWrap) {
 }
 
 TEST(RetransmitWindow, FindsUnackedFramesOnly) {
-    auto w = std::make_unique<Window>();
+    auto w = std::make_unique<Window>(4);
     for (std::uint32_t s = 20; s < 24; ++s) push(*w, s);
     ASSERT_NE(w->find(22), nullptr);
     EXPECT_EQ(w->find(22)->bytes[0], 22);
@@ -59,8 +59,23 @@ TEST(RetransmitWindow, FindsUnackedFramesOnly) {
     EXPECT_NE(w->find(23), nullptr);
 }
 
+TEST(RetransmitWindow, CapacityIsSetAtRuntimeAndClamped) {
+    EXPECT_EQ(Window(1).capacity(), 1u);
+    EXPECT_EQ(Window(1000).capacity(), 1000u);
+    EXPECT_EQ(Window(0).capacity(), 1u);
+    EXPECT_EQ(Window(1u << 20).capacity(), Window::kMaxWindowFrames);
+    // One full-size frame plus a little bookkeeping per slot.
+    EXPECT_GE(Window::bytes_per_frame(), etg::proto::kMaxFrameSize);
+    EXPECT_LE(Window::bytes_per_frame(), etg::proto::kMaxFrameSize + 32);
+
+    Window big(1000);
+    for (std::uint32_t s = 0; s < 1000; ++s) push(big, s);
+    EXPECT_TRUE(big.full());
+    EXPECT_EQ(big.ack(999), 999u);
+}
+
 TEST(RetransmitWindow, HandlesSequenceWrapAround) {
-    auto w = std::make_unique<Window>();
+    auto w = std::make_unique<Window>(4);
     push(*w, 0xFFFFFFFEu);
     push(*w, 0xFFFFFFFFu);
     push(*w, 0u);
