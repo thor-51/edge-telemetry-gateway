@@ -95,6 +95,39 @@ TEST(Chaos, AcksDeliverEveryRecordExactlyOnceDespiteRepeatedResets) {
     RecordProperty("duplicates_dropped", std::to_string(r.col.duplicate_frames));
 }
 
+TEST(Chaos, ResetsAndCorruptionTogetherStillDeliverEveryRecordOnce) {
+    // Both failure modes at once: connections aborted every ~200 ms
+    // (recovered by the retransmit window) and 3% of frames corrupted on
+    // the wire (recovered by NACKs).
+    RunningCollector col(etg::Proto::Tcp);
+    auto pc = proxy_to(etg::Proto::Tcp, col.port());
+    pc.reset_every_ms = 200;
+    pc.seed = 11;
+    RunningProxy proxy(pc);
+    auto cfg = base_config(etg::Proto::Tcp, proxy.port());
+    cfg.rate_hz = 50000;
+    cfg.max_readings = 100000;
+    cfg.inject_corrupt_rate = 0.03;
+    cfg.overflow = etg::OverflowPolicy::Block;
+    cfg.backoff_initial_ms = 10;
+    cfg.backoff_max_ms = 50;
+    auto gw = std::make_unique<etg::Gateway>(cfg);
+    run_to_completion(*gw);
+    std::this_thread::sleep_for(200ms);
+
+    const auto g = gw->stats();
+    const auto c = col.stats();
+    ASSERT_GE(proxy.stats().resets, 3u);
+    ASSERT_GT(g.injected_corruptions, 0u);
+    EXPECT_EQ(c.records, 100000u);
+    EXPECT_EQ(c.missing_frames, 0u);
+    EXPECT_GT(g.nack_resends + g.frames_retransmitted, 0u);
+    RecordProperty("resets", std::to_string(proxy.stats().resets));
+    RecordProperty("corrupted", std::to_string(g.injected_corruptions));
+    RecordProperty("nack_resends", std::to_string(g.nack_resends));
+    RecordProperty("window_resends", std::to_string(g.frames_retransmitted));
+}
+
 TEST(Chaos, WithoutAcksResetsLoseData) {
     const ResetRun r = run_with_resets(false);
     ASSERT_GE(r.proxy.resets, 3u);

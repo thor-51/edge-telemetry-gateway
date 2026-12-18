@@ -111,7 +111,7 @@ TEST(EndToEnd, UdpCorruptFramesAreRejectedByCrc) {
     EXPECT_EQ(c.records, expected);
 }
 
-TEST(EndToEnd, TcpStreamResyncsAfterCorruptFrames) {
+TEST(EndToEnd, TcpCorruptFramesAreRecoveredByNack) {
     RunningCollector col(etg::Proto::Tcp);
     auto cfg = base_config(etg::Proto::Tcp, col.port());
     cfg.rate_hz = 0;
@@ -124,18 +124,51 @@ TEST(EndToEnd, TcpStreamResyncsAfterCorruptFrames) {
 
     const auto g = gw->stats();
     ASSERT_GT(g.injected_corruptions, 0u);
+    ASSERT_TRUE(col.wait_records(20000));
+    std::this_thread::sleep_for(50ms);
+    const auto c = col.stats();
+    // Every corrupted frame is rejected by the CRC, the gap is NACKed, and
+    // the gateway resends that one frame intact: nothing is lost, nothing
+    // is counted twice.
+    EXPECT_EQ(c.records, 20000u);
+    EXPECT_EQ(c.missing_frames, 0u);
+    EXPECT_GE(c.crc_errors, g.injected_corruptions);
+    EXPECT_GT(c.nacks_sent, 0u);
+    EXPECT_GT(g.nack_resends, 0u);
+    EXPECT_GT(c.gaps_filled, 0u);
+    // Mid-stream corruption is repaired by NACK; only a corrupted final
+    // frame (no later frame reveals the gap) falls back to the ACK timeout.
+    EXPECT_LE(g.ack_timeouts, 1u);
+    RecordProperty("corrupted", std::to_string(g.injected_corruptions));
+    RecordProperty("nack_resends", std::to_string(g.nack_resends));
+}
+
+TEST(EndToEnd, NoAckModeStillSkipsCorruptFrames) {
+    // A gateway running --no-ack ignores NACKs, so corrupted frames stay
+    // lost; the collector must count them and must not grow without bound
+    // waiting for resends that never come.
+    RunningCollector col(etg::Proto::Tcp);
+    auto cfg = base_config(etg::Proto::Tcp, col.port());
+    cfg.ack = false;
+    cfg.rate_hz = 0;
+    cfg.max_readings = 40000;
+    cfg.batch_size = 16;  // 2,500 frames: past the collector's 256-frame limit
+    cfg.inject_corrupt_rate = 0.05;
+    cfg.overflow = etg::OverflowPolicy::Block;
+    auto gw = std::make_unique<etg::Gateway>(cfg);
+    run_to_completion(*gw);
+
+    const auto g = gw->stats();
+    ASSERT_GT(g.injected_corruptions, 0u);
     const std::uint64_t expected = g.produced - g.injected_corrupt_records;
     ASSERT_TRUE(col.wait_records(expected));
     std::this_thread::sleep_for(50ms);
     const auto c = col.stats();
-    // Every good frame after a bad one is recovered. A corrupted frame is
-    // skipped by the cumulative ACK once a later frame arrives; only a
-    // corrupted *final* frame gets resent (after the ACK timeout), so at
-    // most one corrupted frame's records can come back.
-    EXPECT_GE(c.records, expected);
-    EXPECT_LE(c.records, expected + proto_max_records());
-    EXPECT_GE(c.crc_errors, g.injected_corruptions);
+    EXPECT_EQ(c.records, expected);
+    // Each corrupted frame is a gap, except a corrupted final frame.
     EXPECT_LE(c.missing_frames, g.injected_corruptions);
+    EXPECT_GE(c.missing_frames + 1, g.injected_corruptions);
+    EXPECT_EQ(g.nack_resends, 0u);
 }
 
 TEST(EndToEnd, CorruptedFinalFrameIsRecoveredByRetransmit) {

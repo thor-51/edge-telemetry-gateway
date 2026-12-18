@@ -11,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "etg/protocol.hpp"
@@ -41,8 +42,10 @@ struct CollectorStats {
     std::uint64_t header_errors = 0;
     std::uint64_t bytes_skipped = 0;
     std::uint64_t duplicate_frames = 0;
-    std::uint64_t missing_frames = 0;  // seq gaps
+    std::uint64_t missing_frames = 0;  // seq gaps not (yet) filled
     std::uint64_t acks_sent = 0;       // TCP only
+    std::uint64_t nacks_sent = 0;      // TCP only
+    std::uint64_t gaps_filled = 0;     // TCP: missing frames that arrived later
     std::uint64_t first_record_us = 0;
     std::uint64_t last_record_us = 0;
     LatencySummary latency;
@@ -81,14 +84,26 @@ public:
 
 private:
     struct SeqState {
-        std::uint32_t expected = 0;
+        std::uint32_t expected = 0;  // lowest seq not yet received
+        std::uint32_t max_seen = 0;  // highest seq received
+        // TCP only: seqs received after a gap, i.e. above `expected`. The
+        // cumulative ACK stays at the gap until the missing frame arrives.
+        std::unordered_set<std::uint32_t> ahead;
     };
+
+    // Most frames remembered past a gap. The gateway never has more than one
+    // window (64 frames) unACKed, so a gap that leaves 4 windows' worth past
+    // it will not be filled (e.g. a gateway running --no-ack): give up on it.
+    static constexpr std::size_t kMaxAhead = 256;
 
     void run_tcp(const std::atomic<bool>& stop, std::uint64_t expect, std::uint64_t deadline_us);
     void run_udp(const std::atomic<bool>& stop, std::uint64_t expect, std::uint64_t deadline_us);
-    // Returns the (device, session) key the frame belongs to.
-    std::uint32_t on_frame(const proto::DecodedFrame& f, std::uint64_t now);
-    void send_ack(int fd, std::uint32_t key);
+    // Records a frame and returns its (device, session) key. With hold_gaps
+    // (TCP), a gap is held open and its missing seqs are appended to `nacks`;
+    // without it (UDP, which never resends), gaps are skipped at once.
+    std::uint32_t on_frame(const proto::DecodedFrame& f, std::uint64_t now, bool hold_gaps,
+                           std::vector<std::uint32_t>* nacks);
+    void send_control(int fd, std::uint32_t key, proto::FrameType type, std::uint32_t seq);
     bool done(const std::atomic<bool>& stop, std::uint64_t expect, std::uint64_t deadline_us) const;
 
     CollectorConfig cfg_;

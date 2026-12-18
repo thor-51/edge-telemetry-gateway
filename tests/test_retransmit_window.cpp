@@ -48,6 +48,17 @@ TEST(RetransmitWindow, ReusesSlotsAfterWrap) {
     }
 }
 
+TEST(RetransmitWindow, FindsUnackedFramesOnly) {
+    auto w = std::make_unique<Window>();
+    for (std::uint32_t s = 20; s < 24; ++s) push(*w, s);
+    ASSERT_NE(w->find(22), nullptr);
+    EXPECT_EQ(w->find(22)->bytes[0], 22);
+    EXPECT_EQ(w->find(19), nullptr);  // never in the window
+    w->ack(22);
+    EXPECT_EQ(w->find(21), nullptr);  // released by the ACK
+    EXPECT_NE(w->find(23), nullptr);
+}
+
 TEST(RetransmitWindow, HandlesSequenceWrapAround) {
     auto w = std::make_unique<Window>();
     push(*w, 0xFFFFFFFEu);
