@@ -53,7 +53,8 @@ void print_stats_json(const etg::Gateway& gw, double elapsed_s) {
         "\"injected_drops\":%llu,\"injected_drop_records\":%llu,\"injected_corruptions\":%llu,"
         "\"injected_corrupt_records\":%llu,\"ring_high_water\":%zu,\"ring_capacity\":%zu,"
         "\"max_rss_kib\":%llu,\"anon_rss_kib\":%llu,\"ack\":%s,\"acks_received\":%llu,"
-        "\"frames_retransmitted\":%llu,\"ack_timeouts\":%llu,\"window_full_stalls\":%llu}\n",
+        "\"frames_retransmitted\":%llu,\"ack_timeouts\":%llu,\"window_full_stalls\":%llu,"
+        "\"nack_resends\":%llu}\n",
         etg::to_string(gw.config().proto), elapsed_s, static_cast<unsigned long long>(s.produced),
         static_cast<unsigned long long>(s.dropped_overflow), static_cast<unsigned long long>(s.frames_sent),
         static_cast<unsigned long long>(s.records_sent), static_cast<unsigned long long>(s.bytes_sent),
@@ -66,7 +67,8 @@ void print_stats_json(const etg::Gateway& gw, double elapsed_s) {
         etg::kRingCapacity, static_cast<unsigned long long>(etg::max_rss_kib()),
         static_cast<unsigned long long>(etg::anon_rss_kib()), gw.config().ack ? "true" : "false",
         static_cast<unsigned long long>(s.acks_received), static_cast<unsigned long long>(s.frames_retransmitted),
-        static_cast<unsigned long long>(s.ack_timeouts), static_cast<unsigned long long>(s.window_full_stalls));
+        static_cast<unsigned long long>(s.ack_timeouts), static_cast<unsigned long long>(s.window_full_stalls),
+        static_cast<unsigned long long>(s.nack_resends));
     std::fflush(stdout);
 }
 

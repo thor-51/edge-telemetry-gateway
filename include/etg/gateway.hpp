@@ -77,6 +77,7 @@ struct GatewayStats {
     std::uint64_t frames_retransmitted = 0;
     std::uint64_t ack_timeouts = 0;
     std::uint64_t window_full_stalls = 0;   // times sending paused for a full window
+    std::uint64_t nack_resends = 0;         // single frames resent on a NACK
 };
 
 class Gateway {
@@ -133,7 +134,7 @@ private:
     std::atomic<std::uint64_t> injected_corruptions_{0}, injected_corrupt_records_{0};
     std::atomic<std::size_t> ring_high_water_{0};
     std::atomic<std::uint64_t> acks_received_{0}, frames_retransmitted_{0};
-    std::atomic<std::uint64_t> ack_timeouts_{0}, window_full_stalls_{0};
+    std::atomic<std::uint64_t> ack_timeouts_{0}, window_full_stalls_{0}, nack_resends_{0};
 
     std::thread producer_;
     std::thread sender_;

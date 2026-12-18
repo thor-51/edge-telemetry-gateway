@@ -130,13 +130,20 @@ bool Gateway::poll_acks(Transport& transport, std::uint64_t& last_progress_us) {
             off += ack_decoder_.feed(buf + off, static_cast<std::size_t>(n) - off);
             while (ack_decoder_.next(ack_frame_) == proto::DecodeStatus::Ok) {
                 const proto::FrameHeader& h = ack_frame_.header;
-                if (h.type != proto::FrameType::Ack || h.device_id != cfg_.device_id ||
-                    h.session_id != cfg_.session_id) {
-                    continue;
-                }
-                if (window_.ack(h.seq) > 0) {
-                    bump(acks_received_);
-                    last_progress_us = now_us();
+                if (h.device_id != cfg_.device_id || h.session_id != cfg_.session_id) continue;
+                if (h.type == proto::FrameType::Ack) {
+                    if (window_.ack(h.seq) > 0) {
+                        bump(acks_received_);
+                        last_progress_us = now_us();
+                    }
+                } else if (h.type == proto::FrameType::Nack) {
+                    // The collector rejected or never got this frame: resend
+                    // just this one from the window, intact.
+                    auto* slot = window_.find(h.seq);
+                    if (slot == nullptr) continue;  // already ACKed (stale NACK)
+                    if (transport.send_all(slot->bytes.data(), slot->len) != SendResult::Ok) return false;
+                    bump(nack_resends_);
+                    bump(bytes_sent_, slot->len);
                 }
             }
         }
@@ -387,6 +394,7 @@ GatewayStats Gateway::stats() const noexcept {
     s.frames_retransmitted = frames_retransmitted_.load(r);
     s.ack_timeouts = ack_timeouts_.load(r);
     s.window_full_stalls = window_full_stalls_.load(r);
+    s.nack_resends = nack_resends_.load(r);
     return s;
 }
 

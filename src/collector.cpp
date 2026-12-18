@@ -113,6 +113,13 @@ CollectorStats Collector::stats() const {
     std::lock_guard<std::mutex> lock(mu_);
     CollectorStats s = stats_;
     s.latency = latency_.summary();
+    // Gaps still open (TCP): seqs between the cumulative ACK and the highest
+    // frame seen that have not arrived (yet).
+    for (const auto& [key, st] : seq_) {
+        if (!proto::seq_before(st.max_seen, st.expected)) {
+            s.missing_frames += (st.max_seen - st.expected + 1) - st.ahead.size();
+        }
+    }
     return s;
 }
 
@@ -136,7 +143,9 @@ void Collector::run(const std::atomic<bool>& stop, std::uint64_t expect_records,
     }
 }
 
-std::uint32_t Collector::on_frame(const proto::DecodedFrame& f, std::uint64_t now) {
+std::uint32_t Collector::on_frame(const proto::DecodedFrame& f, std::uint64_t now, bool hold_gaps,
+                                  std::vector<std::uint32_t>* nacks) {
+    using proto::seq_before;
     std::lock_guard<std::mutex> lock(mu_);
     const std::uint32_t key = (static_cast<std::uint32_t>(f.header.device_id) << 16) | f.header.session_id;
     auto [it, inserted] = seq_.try_emplace(key);
@@ -144,18 +153,45 @@ std::uint32_t Collector::on_frame(const proto::DecodedFrame& f, std::uint64_t no
     const std::uint32_t seq = f.header.seq;
 
     if (inserted) {
-        // Sessions start at seq 0, so anything earlier was lost.
+        // Sessions start at seq 0. Frames before the first one we see went
+        // to an earlier collector or were lost; either way they are not
+        // coming here, so count them and do not ask for them.
         stats_.missing_frames += seq;
         st.expected = seq + 1;
-    } else if (seq == st.expected) {
-        ++st.expected;
-    } else if (static_cast<std::int32_t>(seq - st.expected) > 0) {
-        stats_.missing_frames += seq - st.expected;
-        st.expected = seq + 1;
-    } else {
-        // Older than expected: a TCP resend after reconnect (or UDP reorder).
+        st.max_seen = seq;
+    } else if (seq_before(seq, st.expected) || st.ahead.count(seq) != 0) {
+        // Already have it: a resend after reconnect or NACK, or UDP reorder.
         ++stats_.duplicate_frames;
         return key;
+    } else if (!hold_gaps) {
+        // UDP: nothing will be resent, so a gap is final.
+        stats_.missing_frames += seq - st.expected;
+        st.expected = seq + 1;
+        if (seq_before(st.max_seen, seq)) st.max_seen = seq;
+    } else {
+        // TCP: keep the cumulative ACK at the first gap until it is filled.
+        if (seq != st.expected) {
+            if (seq_before(seq, st.max_seen)) ++stats_.gaps_filled;  // a NACKed frame arrived
+            st.ahead.insert(seq);
+        } else {
+            if (!st.ahead.empty()) ++stats_.gaps_filled;
+            ++st.expected;
+            while (st.ahead.erase(st.expected) != 0) ++st.expected;
+        }
+        if (seq_before(st.max_seen, seq)) {
+            // New gap(s) between the previous highest frame and this one.
+            if (nacks != nullptr) {
+                std::uint32_t asked = 0;
+                for (std::uint32_t m = st.max_seen + 1; m != seq && asked < 64; ++m, ++asked) nacks->push_back(m);
+            }
+            st.max_seen = seq;
+        }
+        // Bound memory: give up on the oldest gap if too much piles up past it.
+        while (st.ahead.size() > kMaxAhead) {
+            ++stats_.missing_frames;
+            ++st.expected;
+            while (st.ahead.erase(st.expected) != 0) ++st.expected;
+        }
     }
 
     if (f.header.type == proto::FrameType::Heartbeat) {
@@ -173,24 +209,23 @@ std::uint32_t Collector::on_frame(const proto::DecodedFrame& f, std::uint64_t no
     return key;
 }
 
-void Collector::send_ack(int fd, std::uint32_t key) {
+void Collector::send_control(int fd, std::uint32_t key, proto::FrameType type, std::uint32_t seq) {
     proto::FrameHeader h;
-    h.type = proto::FrameType::Ack;
+    h.type = type;
     h.device_id = static_cast<std::uint16_t>(key >> 16);
     h.session_id = static_cast<std::uint16_t>(key & 0xFFFF);
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        const auto it = seq_.find(key);
-        if (it == seq_.end()) return;
-        h.seq = it->second.expected;
-    }
+    h.seq = seq;
     std::array<std::uint8_t, proto::frame_size_for(0)> buf{};
     const std::size_t n = proto::encode_frame(h, nullptr, 0, buf.data(), buf.size());
-    // Never block the collector on a slow gateway: if the ACK does not fit in
-    // the socket buffer now, the next batch will carry a newer one.
+    // Never block the collector on a slow gateway. A lost ACK is superseded
+    // by the next one; a lost NACK is covered by the gateway's ACK timeout.
     if (::send(fd, buf.data(), n, MSG_DONTWAIT | kNoSignal) == static_cast<ssize_t>(n)) {
         std::lock_guard<std::mutex> lock(mu_);
-        ++stats_.acks_sent;
+        if (type == proto::FrameType::Ack) {
+            ++stats_.acks_sent;
+        } else {
+            ++stats_.nacks_sent;
+        }
     }
 }
 
@@ -204,6 +239,7 @@ void Collector::run_tcp(const std::atomic<bool>& stop, std::uint64_t expect, std
     std::vector<pollfd> pfds;
     std::array<std::uint8_t, 64 * 1024> buf{};
     auto frame = std::make_unique<proto::DecodedFrame>();
+    std::vector<std::uint32_t> nacks;
 
     while (!done(stop, expect, deadline_us)) {
         pfds.clear();
@@ -240,15 +276,30 @@ void Collector::run_tcp(const std::atomic<bool>& stop, std::uint64_t expect, std
             std::size_t off = 0;
             bool got_frame = false;
             std::uint32_t key = 0;
+            nacks.clear();
             while (off < static_cast<std::size_t>(n)) {
                 off += c.decoder->feed(buf.data() + off, static_cast<std::size_t>(n) - off);
                 while (c.decoder->next(*frame) == proto::DecodeStatus::Ok) {
-                    key = on_frame(*frame, now_us());
+                    key = on_frame(*frame, now_us(), true, &nacks);
                     got_frame = true;
                 }
             }
-            // One cumulative ACK per read, not per frame.
-            if (got_frame) send_ack(c.sock.get(), key);
+            // Ask for each newly missing frame, then one cumulative ACK per
+            // read (not per frame).
+            for (const std::uint32_t m : nacks) send_control(c.sock.get(), key, proto::FrameType::Nack, m);
+            if (got_frame) {
+                std::uint32_t next = 0;
+                bool known = false;
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    const auto st = seq_.find(key);
+                    if (st != seq_.end()) {
+                        next = st->second.expected;
+                        known = true;
+                    }
+                }
+                if (known) send_control(c.sock.get(), key, proto::FrameType::Ack, next);
+            }
             std::lock_guard<std::mutex> lock(mu_);
             stats_.crc_errors += c.decoder->crc_errors() - c.crc_seen;
             stats_.header_errors += c.decoder->header_errors() - c.hdr_seen;
@@ -291,7 +342,7 @@ void Collector::run_udp(const std::atomic<bool>& stop, std::uint64_t expect, std
                     ++stats_.header_errors;  // truncated, oversized or malformed datagram
                 }
             }
-            if (st == proto::DecodeStatus::Ok && frame->frame_size == len) on_frame(*frame, now_us());
+            if (st == proto::DecodeStatus::Ok && frame->frame_size == len) on_frame(*frame, now_us(), false, nullptr);
         }
     }
 }
