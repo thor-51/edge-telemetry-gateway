@@ -108,6 +108,12 @@ jobs:
     # memory ordering, which QEMU on an x86 host does not reproduce.
     runs-on: macos-15
     timeout-minutes: 20
+    # PRs only. Free macOS runners are scarce, and on pushes to main these
+    # jobs repeatedly sat queued until GitHub cancelled them at 15 minutes,
+    # turning main red with no test ever running. They add nothing there:
+    # branch protection requires PRs to be up to date with main and to pass
+    # these jobs first, so main after a merge is exactly what the PR tested.
+    if: github.event_name != 'push'
     strategy:
       fail-fast: false
       matrix:
