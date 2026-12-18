@@ -50,6 +50,10 @@ struct GatewayConfig {
     // Needs a collector that sends ACKs (both bundled collectors do).
     bool ack = true;
     std::uint32_t ack_timeout_ms = 2000;
+    // Retransmit window size in frames (1..4096). Throughput over a link is
+    // capped at window x 64 records per round trip, so size it to the
+    // link's bandwidth x RTT. Memory: ~1 KiB per frame, allocated at start.
+    std::size_t window_frames = kRetransmitFrames;
     int connect_timeout_ms = 1000;
     int send_timeout_ms = 2000;
     // Fault injection (for tests and demos).
@@ -112,8 +116,8 @@ private:
     GatewayConfig cfg_;
     SpscRingBuffer<proto::Reading, kRingCapacity> ring_;
 
-    // Sender-thread-only state for ACK mode. Members rather than locals so
-    // the ~72 KiB lives with the Gateway object, not on a thread stack.
+    // Sender-thread-only state for ACK mode. The window's storage is
+    // allocated once, in the constructor, at the configured size.
     RetransmitWindow window_;
     proto::StreamDecoder ack_decoder_;
     proto::DecodedFrame ack_frame_;

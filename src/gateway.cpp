@@ -32,7 +32,8 @@ std::uint16_t random_session(std::uint64_t seed) {
 
 }  // namespace
 
-Gateway::Gateway(GatewayConfig cfg) : cfg_(std::move(cfg)) {
+Gateway::Gateway(GatewayConfig cfg) : cfg_(std::move(cfg)), window_(cfg_.window_frames) {
+    cfg_.window_frames = window_.capacity();  // report the clamped value
     if (cfg_.seed == 0) cfg_.seed = 0x5EED0000ull + cfg_.device_id;
     if (cfg_.session_id == 0) cfg_.session_id = random_session(cfg_.seed);
     cfg_.batch_size = std::clamp<std::size_t>(cfg_.batch_size, 1, proto::kMaxRecords);

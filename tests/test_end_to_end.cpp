@@ -146,13 +146,14 @@ TEST(EndToEnd, TcpCorruptFramesAreRecoveredByNack) {
 TEST(EndToEnd, NoAckModeStillSkipsCorruptFrames) {
     // A gateway running --no-ack ignores NACKs, so corrupted frames stay
     // lost; the collector must count them and must not grow without bound
-    // waiting for resends that never come.
-    RunningCollector col(etg::Proto::Tcp);
+    // waiting for resends that never come. A small max_ahead makes the
+    // collector give up on gaps many times during the run.
+    RunningCollector col(etg::Proto::Tcp, 0, 256);
     auto cfg = base_config(etg::Proto::Tcp, col.port());
     cfg.ack = false;
     cfg.rate_hz = 0;
     cfg.max_readings = 40000;
-    cfg.batch_size = 16;  // 2,500 frames: past the collector's 256-frame limit
+    cfg.batch_size = 16;  // 2,500 frames: far past the 256-frame limit
     cfg.inject_corrupt_rate = 0.05;
     cfg.overflow = etg::OverflowPolicy::Block;
     auto gw = std::make_unique<etg::Gateway>(cfg);
@@ -330,6 +331,26 @@ TEST(EndToEnd, NoAckModeStillWorksWithAckingCollector) {
     run_to_completion(*gw);
     ASSERT_TRUE(col.wait_records(50000));
     EXPECT_EQ(col.stats().missing_frames, 0u);
+}
+
+TEST(EndToEnd, ConfiguredWindowSizeBoundsFramesInFlight) {
+    // Against a server that never ACKs, exactly one window's worth of frames
+    // goes out before sending pauses: whatever size was configured.
+    for (std::size_t window : {1u, 16u, 200u}) {
+        SilentServer server;
+        auto cfg = base_config(etg::Proto::Tcp, server.port());
+        cfg.window_frames = window;
+        cfg.ack_timeout_ms = 60000;  // no resends during the check
+        cfg.rate_hz = 0;
+        cfg.overflow = etg::OverflowPolicy::Block;
+        auto gw = std::make_unique<etg::Gateway>(cfg);
+        EXPECT_EQ(gw->config().window_frames, window);
+        gw->start();
+        ASSERT_TRUE(wait_until([&] { return gw->stats().window_full_stalls >= 1; }, 10000ms)) << window;
+        std::this_thread::sleep_for(100ms);
+        EXPECT_EQ(gw->stats().frames_sent, window) << "window " << window;
+        gw->stop(0);
+    }
 }
 
 TEST(EndToEnd, AckTimeoutReconnectsAndResendsUnackedFrames) {

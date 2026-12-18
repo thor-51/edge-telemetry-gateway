@@ -187,7 +187,7 @@ std::uint32_t Collector::on_frame(const proto::DecodedFrame& f, std::uint64_t no
             st.max_seen = seq;
         }
         // Bound memory: give up on the oldest gap if too much piles up past it.
-        while (st.ahead.size() > kMaxAhead) {
+        while (st.ahead.size() > cfg_.max_ahead) {
             ++stats_.missing_frames;
             ++st.expected;
             while (st.ahead.erase(st.expected) != 0) ++st.expected;
