@@ -102,29 +102,26 @@ jobs:
       - name: Tests under qemu-aarch64
         run: ctest --test-dir build-arm64 --output-on-failure -j2
 
-  macos-arm64:
-    name: macOS Apple silicon (${{ matrix.sanitizer || 'release' }})
-    # Apple silicon: real ARM hardware with ARM's weaker memory ordering,
-    # which QEMU on an x86 host does not reproduce. Pinned to macos-26 (the
-    # current image, and what macos-latest points to) rather than
-    # macos-latest, so an OS bump never changes results silently. macos-15
-    # jobs kept sitting queued until GitHub cancelled them at 15 minutes.
-    runs-on: macos-26
+  arm64-native:
+    name: Linux arm64 native (${{ matrix.sanitizer || 'release' }})
+    # Real ARM64 hardware on every PR: GitHub's hosted arm64 Linux runners
+    # (free for public repositories). Native execution exercises ARM's
+    # weaker memory ordering, which the QEMU job on an x86 host cannot.
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
-    # PRs only. Free macOS runners are scarce, and on pushes to main these
-    # jobs repeatedly sat queued until GitHub cancelled them at 15 minutes,
-    # turning main red with no test ever running. They add nothing there:
-    # branch protection requires PRs to be up to date with main and to pass
-    # these jobs first, so main after a merge is exactly what the PR tested.
-    if: github.event_name != 'push'
     strategy:
       fail-fast: false
       matrix:
         sanitizer: ["", thread]
     steps:
       - uses: actions/checkout@v4
+      - name: Confirm native arm64
+        run: uname -m | tee /dev/stderr | grep -qx aarch64
       - name: Install dependencies
-        run: brew install ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libgtest-dev
+      - name: Lower ASLR entropy for TSan
+        if: matrix.sanitizer == 'thread'
+        run: sudo sysctl vm.mmap_rnd_bits=28
       - name: Configure
         run: >
           cmake -S . -B build -G Ninja
@@ -134,10 +131,10 @@ jobs:
         run: cmake --build build
       - name: Tests (x3)
         env:
-          TSAN_OPTIONS: halt_on_error=1
+          TSAN_OPTIONS: halt_on_error=1 second_deadlock_stack=1
         run: |
           for i in 1 2 3; do
-            ctest --test-dir build --output-on-failure -j3
+            ctest --test-dir build --output-on-failure -j4
           done
       - name: Interop test (C++ gateway -> Python collector)
         if: matrix.sanitizer == ''
