@@ -15,80 +15,14 @@
 #include <thread>
 #include <vector>
 
+#include "e2e_helpers.hpp"
 #include "etg/collector.hpp"
 #include "etg/gateway.hpp"
 
 namespace {
 
 using namespace std::chrono_literals;
-
-bool wait_until(const std::function<bool()>& pred, std::chrono::milliseconds timeout) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (std::chrono::steady_clock::now() < deadline) {
-        if (pred()) return true;
-        std::this_thread::sleep_for(5ms);
-    }
-    return pred();
-}
-
-// A collector serving on its own thread for the lifetime of the object.
-class RunningCollector {
-public:
-    explicit RunningCollector(etg::Proto proto, std::uint16_t port = 0)
-        : collector_(etg::CollectorConfig{proto, "127.0.0.1", port}) {
-        std::string err;
-        if (!collector_.open(&err)) throw std::runtime_error("collector open: " + err);
-        thread_ = std::thread([this] { collector_.run(stop_); });
-    }
-    ~RunningCollector() { shutdown(); }
-
-    void shutdown() {
-        stop_ = true;
-        if (thread_.joinable()) thread_.join();
-    }
-    std::uint16_t port() const { return collector_.port(); }
-    etg::CollectorStats stats() const { return collector_.stats(); }
-    bool wait_records(std::uint64_t n, std::chrono::milliseconds timeout = 15000ms) const {
-        return wait_until([&] { return stats().records >= n; }, timeout);
-    }
-
-private:
-    etg::Collector collector_;
-    std::atomic<bool> stop_{false};
-    std::thread thread_;
-};
-
-constexpr std::uint64_t proto_max_records() { return etg::proto::kMaxRecords; }
-
-etg::GatewayConfig base_config(etg::Proto proto, std::uint16_t port) {
-    etg::GatewayConfig c;
-    c.proto = proto;
-    c.host = "127.0.0.1";
-    c.port = port;
-    c.device_id = 3;
-    c.heartbeat_ms = 0;  // keep frame counts exact
-    c.backoff_initial_ms = 20;
-    c.backoff_max_ms = 200;
-    return c;
-}
-
-std::uint16_t unused_port() {
-    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    ::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr);
-    socklen_t len = sizeof addr;
-    ::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len);
-    ::close(fd);
-    return ntohs(addr.sin_port);
-}
-
-void run_to_completion(etg::Gateway& gw) {
-    gw.start();
-    ASSERT_TRUE(wait_until([&] { return gw.finished(); }, 20000ms)) << "gateway did not finish";
-    gw.stop();
-}
+using namespace etg_test;
 
 TEST(EndToEnd, TcpDeliversEveryRecordExactlyOnce) {
     RunningCollector col(etg::Proto::Tcp);

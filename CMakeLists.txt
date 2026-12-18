@@ -43,7 +43,8 @@ add_library(etg STATIC
   src/protocol.cpp
   src/transport.cpp
   src/gateway.cpp
-  src/collector.cpp)
+  src/collector.cpp
+  src/chaos_proxy.cpp)
 target_include_directories(etg PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(etg PUBLIC Threads::Threads PRIVATE etg_options)
 
@@ -53,6 +54,9 @@ target_link_libraries(etg-gateway PRIVATE etg etg_options)
 
 add_executable(etg-collector src/collector_main.cpp)
 target_link_libraries(etg-collector PRIVATE etg etg_options)
+
+add_executable(etg-chaos-proxy src/chaos_proxy_main.cpp)
+target_link_libraries(etg-chaos-proxy PRIVATE etg etg_options)
 
 # ---- benchmarks -------------------------------------------------------------
 if(ETG_BUILD_BENCH)
@@ -89,7 +93,8 @@ if(ETG_BUILD_TESTS)
     tests/test_protocol.cpp
     tests/test_transport.cpp
     tests/test_retransmit_window.cpp
-    tests/test_end_to_end.cpp)
+    tests/test_end_to_end.cpp
+    tests/test_chaos.cpp)
   target_link_libraries(etg_tests PRIVATE etg etg_options GTest::gtest_main)
   gtest_discover_tests(etg_tests DISCOVERY_MODE PRE_TEST PROPERTIES TIMEOUT 60)
 

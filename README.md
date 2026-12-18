@@ -84,6 +84,11 @@ python3 collector/collector.py --proto udp --port 9000
 # backoff and resends whatever the old collector had not acknowledged
 # (add --no-ack to see one frame lost per restart instead)
 ./build/etg-gateway --proto tcp --port 9000 --rate 5000 --stats-interval 1
+
+# Put a misbehaving network in between: 25 ms each way, connections aborted
+# every ~500 ms. Watch reconnects climb while the collector misses nothing.
+./build/etg-chaos-proxy --listen-port 9100 --upstream-port 9000 --delay-ms 25 --reset-every-ms 500
+./build/etg-gateway --proto tcp --port 9100 --rate 20000 --stats-interval 1
 ```
 
 ### Sanitizers, valgrind, ARM
@@ -101,7 +106,7 @@ cmake --build build-arm64 && ctest --test-dir build-arm64
 
 ## Testing
 
-There are 58 GoogleTest cases in two binaries, plus a cross-language interop script.
+There are 64 GoogleTest cases in two binaries, plus a cross-language interop script.
 
 | area | what is checked |
 |---|---|
@@ -112,6 +117,7 @@ There are 58 GoogleTest cases in two binaries, plus a cross-language interop scr
 | Retransmit window | Cumulative ACKs release older frames, stale and duplicate ACKs release nothing, slots are reused across wrap-around, and sequence numbers compare correctly across the 32-bit wrap. |
 | End to end | Real gateway and collector over loopback. TCP delivers 50,000 of 50,000 records exactly once. Injected UDP drops show up as sequence gaps. Injected corruption is caught by the CRC (UDP: exact count). The TCP stream resyncs and recovers every good frame. The gateway reconnects when the collector starts late. **A collector restart mid-stream loses no records.** Against a server that reads but never ACKs, the window fills at 64 frames, the ACK timeout fires, and the gateway reconnects and resends the window. With the link down, the gateway drops or blocks as configured. |
 | No allocation | Replaces global `operator new` with a counting version and asserts **zero heap allocations** during ring operations, encode/decode, and 500 ms of the full running pipeline (producer, sender, UDP and collector threads). |
+| Chaos | Gateway and collector with `etg-chaos-proxy` between them. With no faults, the proxy is transparent. **Connections aborted every ~200 ms at 50k records/s: with ACKs, 100,000 of 100,000 records arrive exactly once** (9 resets, 9 frames resent). Without ACKs, the same run loses 576 records, one frame in flight per reset. UDP datagrams dropped on the path show up as collector sequence gaps one for one. With 25 ms each way, throughput stays under one window per round trip. |
 | Interop | `scripts/interop_test.sh` runs the C++ gateway against the Python collector, written separately from the spec, with and without injected corruption. |
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on every push: gcc and clang with `-Werror`, ASan+UBSan and TSan (3 runs each to catch flaky races), valgrind memcheck, the aarch64 cross-build with tests under QEMU, the full suite with and without TSan on **macOS Apple silicon runners** (real ARM hardware), and the interop test. It also runs the benchmark and posts the results to the job summary.
@@ -157,6 +163,22 @@ The two rows show two different mechanisms:
 - **Reading the connection.** After SIGTERM, the old collector had acknowledged every frame it received. In ACK mode the gateway reads the socket, so it sees the close and reconnects *before* writing into the dead connection, and nothing needs resending. In `--no-ack` mode it doesn't read, so it writes one more frame into the dead socket, and that frame is lost.
 - **The retransmit window.** `kill -9` at full speed leaves frames in flight that the old collector never processed. Here the gateway resent up to a full window, and the new collector's count closes the books exactly. In run 1, 1,717,056 records were received plus 20,046 earlier frames of 64 records each acknowledged by the old collector, which adds up to 3,000,000.
 
+### Under a slow link: the window caps throughput at one window per round trip
+
+With ACKs, at most one retransmit window (64 frames × 64 records = 4,096 records) can be unacknowledged, so throughput can't exceed 4,096 records per round-trip time. Measured with `bench/run_window.py` through `etg-chaos-proxy` on the Linux VM, unthrottled producer, 3 s per point:
+
+| one-way delay | RTT | window limit | with ACKs | % of limit |
+|---|---|---|---|---|
+| 1 ms | 2 ms | 2,048,000 records/s | 1,396,432 | 68% |
+| 5 ms | 10 ms | 409,600 | 348,251 | 85% |
+| 10 ms | 20 ms | 204,800 | 186,623 | 91% |
+| 25 ms | 50 ms | 81,920 | 75,245 | 92% |
+| 50 ms | 100 ms | 40,960 | 39,791 | 97% |
+
+From 10 ms RTT up, the gateway runs at 85–97% of the theoretical limit. At 2 ms RTT, fixed overheads dominate: the proxy's 1 ms timer and one ACK per read. Without ACKs, the same runs reach 4.9–7.8M records/s, limited only by the proxy's 4 MB relay buffer, which confirms that the cap comes from the window.
+
+This is a deliberate trade-off. The window is a fixed 67 KiB, so the gateway's memory never grows with link latency, but over a 100 ms link it carries about 40k records/s. A deployment on a long link would size the window to its bandwidth × round-trip time. For example, 1M records/s at 100 ms RTT needs about 100,000 records, or about 1,560 frames (1.6 MiB).
+
 ### The ring buffer: polling policy matters more than lock-freedom
 
 `bench_ring` moves 20M 16-byte readings from one thread to another and reports the median of 7 runs, the min–max spread, and the average ring fill level the consumer saw.
@@ -183,10 +205,11 @@ The Linux ring numbers swing by up to 4× between runs on the shared VM, so trea
 
 ```
 include/etg/   ring_buffer.hpp  crc32.hpp  protocol.hpp  sensor.hpp  transport.hpp  gateway.hpp  collector.hpp
-src/           protocol.cpp  transport.cpp  gateway.cpp  collector.cpp  gateway_main.cpp  collector_main.cpp
+               retransmit_window.hpp  chaos_proxy.hpp
+src/           protocol.cpp  transport.cpp  gateway.cpp  collector.cpp  chaos_proxy.cpp  *_main.cpp
 collector/     collector.py               reference collector in Python
 tests/         GoogleTest suites (unit, end-to-end, no-allocation)
-bench/         bench_ring.cpp, run_bench.py, results-apple-m4.json, results-linux-x86_64.json
+bench/         bench_ring.cpp, run_bench.py, run_window.py, results-*.json
 cmake/         aarch64-linux-gnu.cmake    cross-compilation toolchain
 scripts/       interop_test.sh
 ```
@@ -195,9 +218,10 @@ scripts/       interop_test.sh
 
 - **Delivery across a collector restart is at-least-once, not exactly-once.** Frames the old collector received but hadn't acknowledged yet are resent, so the new one can see up to a window's worth of records again. Exactly-once would need the collector to persist its per-session sequence state, for example next to wherever it stores the data.
 - **A corrupt frame over TCP is skipped, not recovered.** The collector's cumulative ACK moves past a sequence gap, so a frame rejected by the CRC is counted as missing rather than resent. TCP's own checksum makes this rare in practice. Selective NACKs would close the gap.
-- **The window bounds what can be in flight.** 64 frames is up to 4,096 records unacknowledged. On a high-latency link that limits throughput to 64 frames per round trip, so a real deployment would size the window to the link's bandwidth × round-trip time.
+- **The window is fixed at compile time.** 64 frames means at most 4,096 records per round trip: measured at 39,791 records/s over a 100 ms RTT (see Results). Making the window size a build-time or start-up option, bounded by a memory budget, would let a deployment match it to its link.
 - **Weak memory ordering is now tested on real ARM**, not only under QEMU. QEMU user mode on an x86 host doesn't model ARM's weaker memory ordering, so CI also runs the full suite, including the ring buffer's two-thread stress tests and ThreadSanitizer, on Apple silicon runners. The suite also passes natively on an Apple M4. Testing on a Linux ARM board (a Raspberry Pi or a Graviton instance) is still a useful next step.
-- Stretch goals: an MQTT bridge on the collector, TLS for the TCP link, and a `tc netem`-based test with real packet loss and delay.
+- **The chaos proxy works above TCP.** It delays, aborts and drops at the application level, which is what the ACK window has to handle. It doesn't reproduce packet-level loss inside a TCP connection, which the kernel's own retransmission hides from the application anyway. Kernel-level emulation (`tc netem`) needs a kernel module and root, and wasn't available in every test environment.
+- Stretch goals: an MQTT bridge on the collector, TLS for the TCP link, and selective NACKs so a frame rejected by the CRC is resent rather than skipped.
 
 ## License
 
