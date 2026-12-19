@@ -113,6 +113,14 @@ private:
     // Resends every unacknowledged frame after a reconnect.
     bool resend_window(Transport& transport);
 
+    // Event-driven idling (sender thread). Sleeps until the ring holds at
+    // least `need` more readings than the sender has taken (0 = don't wake
+    // for data), `sock_fd` is readable (an ACK arrived; -1 = ignore), or
+    // `max_wait_us` passes. The producer rings a pipe "doorbell" only when
+    // the sender has asked for it, so the fast path costs one relaxed load.
+    void idle_wait(std::uint64_t popped, std::size_t need, int sock_fd, std::uint64_t max_wait_us);
+    void ring_doorbell() noexcept;
+
     GatewayConfig cfg_;
     SpscRingBuffer<proto::Reading, kRingCapacity> ring_;
 
@@ -121,6 +129,12 @@ private:
     RetransmitWindow window_;
     proto::StreamDecoder ack_decoder_;
     proto::DecodedFrame ack_frame_;
+
+    // Doorbell: wake_target_ is the push count at which the producer should
+    // ring (0 = sender not waiting). Socket is a plain RAII fd owner here.
+    std::atomic<std::uint64_t> wake_target_{0};
+    Socket doorbell_read_;
+    Socket doorbell_write_;
 
     std::atomic<bool> stop_producing_{false};
     std::atomic<bool> hard_stop_{false};
