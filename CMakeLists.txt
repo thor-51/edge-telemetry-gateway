@@ -44,7 +44,8 @@ add_library(etg STATIC
   src/transport.cpp
   src/gateway.cpp
   src/collector.cpp
-  src/chaos_proxy.cpp)
+  src/chaos_proxy.cpp
+  src/mqtt.cpp)
 target_include_directories(etg PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(etg PUBLIC Threads::Threads PRIVATE etg_options)
 
@@ -94,7 +95,8 @@ if(ETG_BUILD_TESTS)
     tests/test_transport.cpp
     tests/test_retransmit_window.cpp
     tests/test_end_to_end.cpp
-    tests/test_chaos.cpp)
+    tests/test_chaos.cpp
+    tests/test_mqtt_codec.cpp)
   target_link_libraries(etg_tests PRIVATE etg etg_options GTest::gtest_main)
   gtest_discover_tests(etg_tests DISCOVERY_MODE PRE_TEST PROPERTIES TIMEOUT 60)
 
