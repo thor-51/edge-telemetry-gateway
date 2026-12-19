@@ -1,0 +1,182 @@
+{
+  "machine": "Linux-6.18.44-fc-v3140-x86_64-with-glibc2.39",
+  "repeat": 3,
+  "duration_s": 4.0,
+  "rows": [
+    {
+      "rate_hz": 1,
+      "records_per_s": 0.9947774185525988,
+      "cpu_pct_of_core": 0.942874906739617,
+      "cpu_pct_min": 0.8288236757025614,
+      "cpu_pct_max": 1.041496767777225,
+      "cpu_ns_per_record": 9478250.0,
+      "runs": [
+        {
+          "records_per_s": 0.9947774185525988,
+          "cpu_pct_of_core": 0.8288236757025614,
+          "cpu_ns_per_record": 8331749.999999999
+        },
+        {
+          "records_per_s": 0.9945300845350571,
+          "cpu_pct_of_core": 1.041496767777225,
+          "cpu_ns_per_record": 10472249.999999998
+        },
+        {
+          "records_per_s": 0.9947774185525988,
+          "cpu_pct_of_core": 0.942874906739617,
+          "cpu_ns_per_record": 9478250.0
+        }
+      ]
+    },
+    {
+      "rate_hz": 100,
+      "records_per_s": 99.72575417601595,
+      "cpu_pct_of_core": 2.6713787085514835,
+      "cpu_pct_min": 2.3876589379207176,
+      "cpu_pct_max": 2.721011964107677,
+      "cpu_ns_per_record": 267872.5,
+      "runs": [
+        {
+          "records_per_s": 99.72575417601595,
+          "cpu_pct_of_core": 2.3876589379207176,
+          "cpu_ns_per_record": 239422.5
+        },
+        {
+          "records_per_s": 99.70089730807578,
+          "cpu_pct_of_core": 2.721011964107677,
+          "cpu_ns_per_record": 272917.49999999994
+        },
+        {
+          "records_per_s": 99.72575417601595,
+          "cpu_pct_of_core": 2.6713787085514835,
+          "cpu_ns_per_record": 267872.5
+        }
+      ]
+    },
+    {
+      "rate_hz": 1000,
+      "records_per_s": 999.5002498750625,
+      "cpu_pct_of_core": 6.913836948391922,
+      "cpu_pct_min": 6.8390054972513745,
+      "cpu_pct_max": 7.708341658341658,
+      "cpu_ns_per_record": 69190.11976047904,
+      "runs": [
+        {
+          "records_per_s": 999.5004995004996,
+          "cpu_pct_of_core": 7.708341658341658,
+          "cpu_ns_per_record": 77121.93903048476
+        },
+        {
+          "records_per_s": 999.5002498750625,
+          "cpu_pct_of_core": 6.8390054972513745,
+          "cpu_ns_per_record": 68424.24999999999
+        },
+        {
+          "records_per_s": 999.2520568436798,
+          "cpu_pct_of_core": 6.913836948391922,
+          "cpu_ns_per_record": 69190.11976047904
+        }
+      ]
+    },
+    {
+      "rate_hz": 10000,
+      "records_per_s": 9995.002498750626,
+      "cpu_pct_of_core": 22.235477437048115,
+      "cpu_pct_min": 20.80226989274133,
+      "cpu_pct_max": 23.576686656671665,
+      "cpu_ns_per_record": 22247.125146548926,
+      "runs": [
+        {
+          "records_per_s": 9995.002498750626,
+          "cpu_pct_of_core": 23.576686656671665,
+          "cpu_ns_per_record": 23588.475
+        },
+        {
+          "records_per_s": 9995.011224744325,
+          "cpu_pct_of_core": 20.80226989274133,
+          "cpu_ns_per_record": 20812.652857499375
+        },
+        {
+          "records_per_s": 9994.76439790576,
+          "cpu_pct_of_core": 22.235477437048115,
+          "cpu_ns_per_record": 22247.125146548926
+        }
+      ]
+    },
+    {
+      "rate_hz": 100000,
+      "records_per_s": 99964.2767924057,
+      "cpu_pct_of_core": 46.294454159380464,
+      "cpu_pct_min": 43.296608478802995,
+      "cpu_pct_max": 46.912231652521214,
+      "cpu_ns_per_record": 4631.099793331117,
+      "runs": [
+        {
+          "records_per_s": 99912.13180229654,
+          "cpu_pct_of_core": 46.912231652521214,
+          "cpu_ns_per_record": 4695.348883692111
+        },
+        {
+          "records_per_s": 99964.2767924057,
+          "cpu_pct_of_core": 46.294454159380464,
+          "cpu_ns_per_record": 4631.099793331117
+        },
+        {
+          "records_per_s": 99972.81795511223,
+          "cpu_pct_of_core": 43.296608478802995,
+          "cpu_ns_per_record": 4330.838058225303
+        }
+      ]
+    },
+    {
+      "rate_hz": 1000000,
+      "records_per_s": 999687.7341993505,
+      "cpu_pct_of_core": 56.890875093492895,
+      "cpu_pct_min": 55.23853646353648,
+      "cpu_pct_max": 57.87436922308268,
+      "cpu_ns_per_record": 569.5568330556135,
+      "runs": [
+        {
+          "records_per_s": 998862.1291448516,
+          "cpu_pct_of_core": 56.890875093492895,
+          "cpu_ns_per_record": 569.5568330556135
+        },
+        {
+          "records_per_s": 999735.5144855146,
+          "cpu_pct_of_core": 55.23853646353648,
+          "cpu_ns_per_record": 552.5315012137326
+        },
+        {
+          "records_per_s": 999687.7341993505,
+          "cpu_pct_of_core": 57.87436922308268,
+          "cpu_ns_per_record": 578.9244705441369
+        }
+      ]
+    },
+    {
+      "rate_hz": 0,
+      "records_per_s": 6046544.825882933,
+      "cpu_pct_of_core": 147.3904562268804,
+      "cpu_pct_min": 143.32603111879473,
+      "cpu_pct_max": 148.29900224494887,
+      "cpu_ns_per_record": 238.15858163037709,
+      "runs": [
+        {
+          "records_per_s": 6046544.825882933,
+          "cpu_pct_of_core": 143.32603111879473,
+          "cpu_ns_per_record": 237.03790387077115
+        },
+        {
+          "records_per_s": 5962186.6831072755,
+          "cpu_pct_of_core": 147.3904562268804,
+          "cpu_ns_per_record": 247.2087240147701
+        },
+        {
+          "records_per_s": 6226901.4716887,
+          "cpu_pct_of_core": 148.29900224494887,
+          "cpu_ns_per_record": 238.15858163037709
+        }
+      ]
+    }
+  ]
+}
