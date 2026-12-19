@@ -38,7 +38,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: brew install ninja
+        run: |
+          brew install ninja mosquitto
+          # Homebrew puts the mosquitto broker in sbin, which isn't on PATH.
+          echo "$(brew --prefix)/sbin" >> "$GITHUB_PATH"
       - name: Configure
         run: >
           cmake -S . -B build -G Ninja
