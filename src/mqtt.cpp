@@ -1,5 +1,7 @@
 #include "etg/mqtt.hpp"
 
+#include <utility>
+
 namespace etg::mqtt {
 
 namespace {
@@ -160,5 +162,227 @@ bool parse_publish(const Packet& p, Message& out) {
     out.payload.assign(p.body.begin() + static_cast<std::ptrdiff_t>(off), p.body.end());
     return true;
 }
+
+}  // namespace etg::mqtt
+
+// ---- client ----------------------------------------------------------------
+
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+
+namespace etg::mqtt {
+
+namespace {
+#if defined(MSG_NOSIGNAL)
+constexpr int kNoSignal = MSG_NOSIGNAL;
+#else
+constexpr int kNoSignal = 0;
+#endif
+}  // namespace
+
+Client::Client(ClientConfig cfg) : cfg_(std::move(cfg)) {}
+
+Client::~Client() { drop(); }
+
+bool Client::connect(std::string* err) {
+    auto fail = [&](const std::string& why) {
+        if (err) *err = why;
+        sock_.reset();
+        return false;
+    };
+    drop();
+    reader_ = PacketReader{};
+
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* res = nullptr;
+    char port[8];
+    std::snprintf(port, sizeof port, "%u", static_cast<unsigned>(cfg_.port));
+    if (::getaddrinfo(cfg_.host.c_str(), port, &hints, &res) != 0 || res == nullptr) {
+        return fail("cannot resolve " + cfg_.host);
+    }
+    for (addrinfo* ai = res; ai != nullptr && !sock_.valid(); ai = ai->ai_next) {
+        Socket s(::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol));
+        if (!s.valid()) continue;
+        const int flags = ::fcntl(s.get(), F_GETFL, 0);
+        ::fcntl(s.get(), F_SETFL, flags | O_NONBLOCK);
+        int rc = ::connect(s.get(), ai->ai_addr, ai->ai_addrlen);
+        if (rc != 0 && errno == EINPROGRESS) {
+            pollfd pfd{s.get(), POLLOUT, 0};
+            rc = ::poll(&pfd, 1, cfg_.timeout_ms) == 1 ? 0 : -1;
+            int soerr = 0;
+            socklen_t len = sizeof soerr;
+            if (rc == 0 && (::getsockopt(s.get(), SOL_SOCKET, SO_ERROR, &soerr, &len) != 0 || soerr != 0)) rc = -1;
+        }
+        if (rc != 0) continue;
+        ::fcntl(s.get(), F_SETFL, flags & ~O_NONBLOCK);
+        int one = 1;
+        ::setsockopt(s.get(), IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+#if defined(SO_NOSIGPIPE)
+        ::setsockopt(s.get(), SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+        timeval tv{};
+        tv.tv_sec = cfg_.timeout_ms / 1000;
+        tv.tv_usec = (cfg_.timeout_ms % 1000) * 1000;
+        ::setsockopt(s.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+        sock_ = std::move(s);
+    }
+    ::freeaddrinfo(res);
+    if (!sock_.valid()) return fail("cannot connect to " + cfg_.host + ":" + port);
+
+    std::vector<std::uint8_t> pkt;
+    encode_connect(cfg_.client_id, cfg_.keepalive_s, cfg_.clean_session, pkt);
+    if (!send_bytes(pkt)) return fail("CONNECT send failed");
+    Packet ack;
+    if (!wait_for(PacketType::Connack, ack, cfg_.timeout_ms)) return fail("no CONNACK");
+    bool present = false;
+    std::uint8_t rc = 0;
+    if (!parse_connack(ack, present, rc)) return fail("malformed CONNACK");
+    if (rc != 0) return fail("broker refused connection, code " + std::to_string(rc));
+    return true;
+}
+
+void Client::disconnect() {
+    if (!sock_.valid()) return;
+    std::vector<std::uint8_t> pkt;
+    encode_disconnect(pkt);
+    send_bytes(pkt);
+    drop();
+}
+
+void Client::drop() { sock_.reset(); }
+
+bool Client::send_bytes(const std::vector<std::uint8_t>& bytes) {
+    std::size_t off = 0;
+    while (off < bytes.size()) {
+        if (!sock_.valid()) return false;
+        const ssize_t n = ::send(sock_.get(), bytes.data() + off, bytes.size() - off, kNoSignal);
+        if (n > 0) {
+            off += static_cast<std::size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            drop();
+            return false;
+        }
+    }
+    last_send_ = std::chrono::steady_clock::now();
+    return true;
+}
+
+bool Client::publish(const std::string& topic, const std::uint8_t* payload, std::size_t len, std::uint8_t qos,
+                     std::uint16_t packet_id, bool dup) {
+    std::vector<std::uint8_t> pkt;
+    encode_publish(topic, payload, len, qos, false, dup, packet_id, pkt);
+    return send_bytes(pkt);
+}
+
+bool Client::subscribe(const std::string& filter, std::uint8_t qos) {
+    std::vector<std::uint8_t> pkt;
+    encode_subscribe(1, filter, qos, pkt);
+    if (!send_bytes(pkt)) return false;
+    Packet ack;
+    std::uint16_t id = 0;
+    std::uint8_t granted = 0;
+    return wait_for(PacketType::Suback, ack, cfg_.timeout_ms) && parse_suback(ack, id, granted);
+}
+
+bool Client::read_some(int timeout_ms) {
+    if (!sock_.valid()) return false;
+    pollfd pfd{sock_.get(), POLLIN, 0};
+    const int rc = ::poll(&pfd, 1, timeout_ms);
+    if (rc < 0) return errno == EINTR;
+    if (rc == 0) return true;
+    std::uint8_t buf[16 * 1024];
+    for (;;) {
+        const ssize_t n = ::recv(sock_.get(), buf, sizeof buf, MSG_DONTWAIT);
+        if (n > 0) {
+            reader_.feed(buf, static_cast<std::size_t>(n));
+            if (static_cast<std::size_t>(n) < sizeof buf) return true;
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return true;
+        drop();  // EOF or error
+        return false;
+    }
+}
+
+bool Client::handle(const Packet& p) {
+    switch (p.type) {
+        case PacketType::Puback: {
+            std::uint16_t id = 0;
+            if (parse_puback(p, id)) pubacks_.push_back(id);
+            return true;
+        }
+        case PacketType::Publish: {
+            Message m;
+            if (!parse_publish(p, m)) return true;
+            if (m.qos == 1) {
+                std::vector<std::uint8_t> ack;
+                encode_puback(m.packet_id, ack);
+                if (!send_bytes(ack)) return false;
+            }
+            messages_.push_back(std::move(m));
+            return true;
+        }
+        default:
+            return true;  // PINGRESP and anything else needs no action
+    }
+}
+
+bool Client::poll(int timeout_ms) {
+    if (!read_some(timeout_ms)) return false;
+    Packet p;
+    for (;;) {
+        const auto st = reader_.next(p);
+        if (st == PacketReader::Status::NeedMore) return true;
+        if (st == PacketReader::Status::Malformed) {
+            drop();
+            return false;
+        }
+        if (!handle(p)) return false;
+    }
+}
+
+bool Client::wait_for(PacketType type, Packet& out, int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        Packet p;
+        while (reader_.next(p) == PacketReader::Status::Ok) {
+            if (p.type == type) {
+                out = std::move(p);
+                return true;
+            }
+            if (!handle(p)) return false;
+        }
+        const auto left =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+        if (left <= 0) return false;
+        if (!read_some(static_cast<int>(left))) return false;
+    }
+}
+
+bool Client::keepalive() {
+    if (!sock_.valid()) return false;
+    if (cfg_.keepalive_s == 0) return true;
+    if (std::chrono::steady_clock::now() - last_send_ < std::chrono::milliseconds(cfg_.keepalive_s * 500)) return true;
+    std::vector<std::uint8_t> pkt;
+    encode_pingreq(pkt);
+    return send_bytes(pkt);
+}
+
+std::vector<std::uint16_t> Client::take_pubacks() { return std::exchange(pubacks_, {}); }
+std::vector<Message> Client::take_messages() { return std::exchange(messages_, {}); }
 
 }  // namespace etg::mqtt

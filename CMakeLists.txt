@@ -96,7 +96,8 @@ if(ETG_BUILD_TESTS)
     tests/test_retransmit_window.cpp
     tests/test_end_to_end.cpp
     tests/test_chaos.cpp
-    tests/test_mqtt_codec.cpp)
+    tests/test_mqtt_codec.cpp
+    tests/test_mqtt_client.cpp)
   target_link_libraries(etg_tests PRIVATE etg etg_options GTest::gtest_main)
   gtest_discover_tests(etg_tests DISCOVERY_MODE PRE_TEST PROPERTIES TIMEOUT 60)
 
