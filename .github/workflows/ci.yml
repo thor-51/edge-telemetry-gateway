@@ -146,6 +146,33 @@ jobs:
         if: matrix.sanitizer == ''
         run: scripts/interop_test.sh build
 
+  fuzz:
+    name: fuzz (libFuzzer, 60 s per target)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang libclang-rt-18-dev
+      - name: Build fuzz targets (coverage + ASan + UBSan)
+        run: |
+          CXX=clang++ cmake -S . -B build-fuzz -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DETG_FUZZ=ON -DETG_BUILD_TESTS=OFF -DETG_BUILD_BENCH=OFF -DETG_WERROR=ON
+          cmake --build build-fuzz
+      - name: Fuzz
+        run: |
+          python3 fuzz/make_corpus.py corpus
+          mkdir -p findings
+          for t in frame stream mqtt; do
+            ./build-fuzz/fuzz_$t corpus/$t -max_total_time=60 -artifact_prefix=findings/ 2>&1 | tail -3
+          done
+      - name: Upload failing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-findings
+          path: findings/
+
   benchmark:
     name: benchmark (informational)
     runs-on: ubuntu-24.04

@@ -105,6 +105,25 @@ TEST(MqttCodec, ReaderRejectsFiveByteRemainingLength) {
     EXPECT_EQ(r.next(p), PacketReader::Status::Malformed);
 }
 
+TEST(MqttCodec, ReaderEnforcesFixedHeaderRules) {
+    // Found by fuzzing: the reader used to accept packets MQTT 3.1.1 forbids.
+    auto status = [](Bytes b) {
+        PacketReader r;
+        r.feed(b.data(), b.size());
+        Packet p;
+        return r.next(p);
+    };
+    using S = PacketReader::Status;
+    EXPECT_EQ(status({0x00, 0x00}), S::Malformed);              // type 0 is reserved
+    EXPECT_EQ(status({0xF0, 0x00}), S::Malformed);              // type 15 is reserved
+    EXPECT_EQ(status({0x6F, 0x00}), S::Malformed);              // PUBREL needs flags 0b0010
+    EXPECT_EQ(status({0x62, 0x02, 0x00, 0x01}), S::Ok);         // ...like this
+    EXPECT_EQ(status({0x41, 0x02, 0x00, 0x01}), S::Malformed);  // PUBACK needs flags 0
+    EXPECT_EQ(status({0xD1, 0x00}), S::Malformed);              // PINGRESP needs flags 0
+    EXPECT_EQ(status({0x36, 0x05, 0x00, 0x01, 't', 0x00, 0x01}), S::Malformed);  // PUBLISH QoS 3
+    EXPECT_EQ(status({0x3B, 0x05, 0x00, 0x01, 't', 0x00, 0x01}), S::Ok);  // PUBLISH any valid flags
+}
+
 TEST(MqttCodec, ParsesConnackAndSuback) {
     Packet p;
     p.type = PacketType::Connack;

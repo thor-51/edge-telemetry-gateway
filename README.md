@@ -96,6 +96,17 @@ mosquitto_sub -t 'etg/#' -v
 ./build/etg-gateway --proto tcp --port 9100 --rate 20000 --stats-interval 1
 ```
 
+### Fuzzing
+
+Needs Clang with libFuzzer (Linux: `apt-get install clang libclang-rt-18-dev`; Apple's Clang doesn't include libFuzzer, so on macOS use Homebrew's `llvm`):
+
+```bash
+CXX=clang++ cmake -S . -B build-fuzz -DETG_FUZZ=ON -DETG_BUILD_TESTS=OFF
+cmake --build build-fuzz
+python3 fuzz/make_corpus.py corpus
+./build-fuzz/fuzz_mqtt corpus/mqtt -max_total_time=300    # also fuzz_frame, fuzz_stream
+```
+
 ### Sanitizers, valgrind, ARM
 
 ```bash
@@ -127,7 +138,7 @@ Tested against a real Mosquitto broker (see Testing). It's also checked with the
 
 ## Testing
 
-There are 86 GoogleTest cases in two binaries, plus a cross-language interop script.
+There are 87 GoogleTest cases in two binaries, plus a cross-language interop script.
 
 | area | what is checked |
 |---|---|
@@ -141,6 +152,7 @@ There are 86 GoogleTest cases in two binaries, plus a cross-language interop scr
 | Chaos | Gateway and collector with `etg-chaos-proxy` between them. With no faults, the proxy is transparent. **Connections aborted every ~200 ms at 50k records/s: with ACKs, 100,000 of 100,000 records arrive exactly once** (9 resets, 9 frames resent). Without ACKs, the same run loses 576 records, one frame in flight per reset. UDP datagrams dropped on the path show up as collector sequence gaps one for one. **Resets and 3% corruption together: 100,000 of 100,000 records exactly once** (9 resets, 51 frames resent by NACK, 18 by the window). With 25 ms each way, throughput stays under one window per round trip. |
 | Interop | `scripts/interop_test.sh` runs the C++ gateway against the Python collector, which was written separately from the spec, including its ACKs and NACKs. Over TCP with 5% corruption, **every record must arrive** (for example, 23 frames corrupted, 23 NACKed by Python and resent by C++, 20,000 of 20,000). Over UDP, the CRC must catch every corrupted frame. |
 | MQTT | **Codec:** exact bytes against the MQTT 3.1.1 spec, including every remaining-length boundary in the spec's table. **Client, against a real Mosquitto:** 200 QoS 0 messages arrive in order, and 50 QoS 1 publishes are each PUBACKed. For keepalive, of two idle clients the broker drops the silent one and keeps the pinging one; removing the ping makes this test fail. **Bridge:** 20,000 of 20,000 records reach a subscriber. With the broker dead, the collector still gets every record at full speed while the bridge queues up to its limit and counts the rest. With the broker starting late, everything queued is delivered. With the broker killed and restarted mid-stream, every message is PUBACKed (8 in-flight messages resent). These tests skip themselves when Mosquitto isn't installed, and CI fails if they skip. |
+| Fuzzing | libFuzzer with ASan and UBSan on the three parsers that read untrusted network bytes, checking invariants as well as crashes. Any frame the decoder accepts must survive re-encoding unchanged. The stream decoder's byte accounting must be exact (delivered + skipped + buffered = fed). Every PUBLISH the MQTT reader parses must re-encode identically. **5 minutes per target: 174M, 11M and 4.4M inputs, no failures**, after one real finding: the MQTT reader accepted packets that MQTT 3.1.1 forbids (reserved types, invalid fixed-header flags), and it now rejects them. CI fuzzes each target for 60 s on every PR. |
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on every pull request and on `main`: gcc and clang with `-Werror`, ASan+UBSan and TSan (3 runs each to catch flaky races), valgrind memcheck, the aarch64 cross-build with tests under QEMU, the full suite with and without TSan **natively on ARM64 Linux** (GitHub's `ubuntu-24.04-arm` runners), and the interop test. It also runs the benchmark and posts the results to the job summary. Branch protection requires all of these, except the benchmark, to pass before anything merges into `main`.
 
@@ -245,6 +257,7 @@ collector/     collector.py               reference collector in Python
 tests/         GoogleTest suites (unit, end-to-end, no-allocation)
 bench/         bench_ring.cpp, run_bench.py, run_window.py, results-*.json
 cmake/         aarch64-linux-gnu.cmake    cross-compilation toolchain
+fuzz/          libFuzzer targets and seed-corpus generator
 scripts/       interop_test.sh
 ```
 

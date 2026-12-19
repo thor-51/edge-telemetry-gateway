@@ -116,8 +116,22 @@ PacketReader::Status PacketReader::next(Packet& out) {
     const std::size_t header = i + 1;
     if (avail < header + len) return Status::NeedMore;
 
-    out.type = static_cast<PacketType>(p[0] >> 4);
-    out.flags = p[0] & 0x0F;
+    // Fixed-header rules a receiver must enforce (MQTT 3.1.1, 2.2.1-2.2.2,
+    // 3.3.1): types 0 and 15 are reserved; PUBREL, SUBSCRIBE and UNSUBSCRIBE
+    // must carry flags 0b0010 and every other non-PUBLISH type 0b0000; a
+    // PUBLISH must not have both QoS bits set. Found by fuzzing.
+    const std::uint8_t type = p[0] >> 4;
+    const std::uint8_t flags = p[0] & 0x0F;
+    if (type == 0 || type == 15) return Status::Malformed;
+    if (type == 3) {
+        if ((flags & 0x06) == 0x06) return Status::Malformed;
+    } else {
+        const std::uint8_t required = (type == 6 || type == 8 || type == 10) ? 0x02 : 0x00;
+        if (flags != required) return Status::Malformed;
+    }
+
+    out.type = static_cast<PacketType>(type);
+    out.flags = flags;
     out.body.assign(p + header, p + header + len);
     pos_ += header + len;
     return Status::Ok;
