@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "etg/clock.hpp"
+#include "etg/mqtt_bridge.hpp"
 
 namespace etg {
 
@@ -145,6 +146,16 @@ void Collector::run(const std::atomic<bool>& stop, std::uint64_t expect_records,
 
 std::uint32_t Collector::on_frame(const proto::DecodedFrame& f, std::uint64_t now, bool hold_gaps,
                                   std::vector<std::uint32_t>* nacks) {
+    bool accepted_data = false;
+    const std::uint32_t key = record_frame(f, now, hold_gaps, nacks, accepted_data);
+    // Outside the collector's lock: formatting and queueing for MQTT must
+    // not hold up stats() or the next frame.
+    if (accepted_data && bridge_ != nullptr) bridge_->offer(f);
+    return key;
+}
+
+std::uint32_t Collector::record_frame(const proto::DecodedFrame& f, std::uint64_t now, bool hold_gaps,
+                                      std::vector<std::uint32_t>* nacks, bool& accepted_data) {
     using proto::seq_before;
     std::lock_guard<std::mutex> lock(mu_);
     const std::uint32_t key = (static_cast<std::uint32_t>(f.header.device_id) << 16) | f.header.session_id;
@@ -199,6 +210,7 @@ std::uint32_t Collector::on_frame(const proto::DecodedFrame& f, std::uint64_t no
         return key;
     }
     ++stats_.frames_ok;
+    accepted_data = true;
     stats_.records += f.header.record_count;
     if (stats_.first_record_us == 0) stats_.first_record_us = now;
     stats_.last_record_us = now;

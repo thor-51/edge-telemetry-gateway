@@ -4,6 +4,7 @@
 //
 // Prints a one-line JSON summary on exit.
 #include <atomic>
+#include <memory>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +12,7 @@
 #include <thread>
 
 #include "etg/collector.hpp"
+#include "etg/mqtt_bridge.hpp"
 
 namespace {
 
@@ -24,7 +26,14 @@ void usage() {
                  "  --bind ADDR       IPv4 address to bind (default 127.0.0.1)\n"
                  "  --port P          port, 0 = ephemeral (default 9000)\n"
                  "  --expect N        exit after N records (default 0 = run until signal)\n"
-                 "  --duration S      exit after S seconds (default 0 = no limit)\n");
+                 "  --duration S      exit after S seconds (default 0 = no limit)\n"
+                 "MQTT bridge (off unless --mqtt-host is given):\n"
+                 "  --mqtt-host H         broker host\n"
+                 "  --mqtt-port P         broker port (default 1883)\n"
+                 "  --mqtt-qos 0|1        delivery guarantee to the broker (default 1)\n"
+                 "  --mqtt-topic-prefix S topics are S/<device_id>/telemetry (default etg)\n"
+                 "  --mqtt-client-id S    MQTT client id (default etg-collector)\n"
+                 "  --mqtt-queue N        messages buffered while the broker is slow or down (default 10000)\n");
 }
 
 }  // namespace
@@ -33,6 +42,8 @@ int main(int argc, char** argv) {
     etg::CollectorConfig cfg;
     unsigned long long expect = 0;
     double duration_s = 0;
+    etg::MqttBridgeConfig mqtt;
+    std::string mqtt_host;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -50,6 +61,12 @@ int main(int argc, char** argv) {
         else if (a == "--port") cfg.port = static_cast<std::uint16_t>(std::atoi(val()));
         else if (a == "--expect") expect = std::strtoull(val(), nullptr, 10);
         else if (a == "--duration") duration_s = std::atof(val());
+        else if (a == "--mqtt-host") mqtt_host = val();
+        else if (a == "--mqtt-port") mqtt.client.port = static_cast<std::uint16_t>(std::atoi(val()));
+        else if (a == "--mqtt-qos") mqtt.qos = static_cast<std::uint8_t>(std::atoi(val()) ? 1 : 0);
+        else if (a == "--mqtt-topic-prefix") mqtt.topic_prefix = val();
+        else if (a == "--mqtt-client-id") mqtt.client.client_id = val();
+        else if (a == "--mqtt-queue") mqtt.queue_limit = static_cast<std::size_t>(std::strtoull(val(), nullptr, 10));
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); usage(); return 2; }
     }
@@ -66,7 +83,18 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "etg-collector: listening %s://%s:%u\n", etg::to_string(cfg.proto), cfg.bind.c_str(),
                  collector.port());
 
+    std::unique_ptr<etg::MqttBridge> bridge;
+    if (!mqtt_host.empty()) {
+        mqtt.client.host = mqtt_host;
+        bridge = std::make_unique<etg::MqttBridge>(mqtt);
+        collector.set_mqtt_bridge(bridge.get());
+        bridge->start();
+        std::fprintf(stderr, "etg-collector: forwarding to mqtt://%s:%u topic %s/<device>/telemetry qos %u\n",
+                     mqtt_host.c_str(), mqtt.client.port, mqtt.topic_prefix.c_str(), mqtt.qos);
+    }
+
     collector.run(g_stop, expect, static_cast<std::uint64_t>(duration_s * 1000));
+    if (bridge) bridge->stop(2000);  // flush what is queued, collect PUBACKs
 
     const etg::CollectorStats s = collector.stats();
     const double span_s =
@@ -90,5 +118,16 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(s.latency.p99_us), static_cast<unsigned long long>(s.latency.p999_us),
         static_cast<unsigned long long>(s.latency.max_us),
         static_cast<unsigned long long>(s.latency.over_range));
+    if (bridge) {
+        const etg::MqttBridgeStats m = bridge->stats();
+        std::printf("{\"role\":\"mqtt-bridge\",\"offered\":%llu,\"published\":%llu,\"acked\":%llu,"
+                    "\"resent\":%llu,\"dropped_queue_full\":%llu,\"connects\":%llu,\"reconnects\":%llu,"
+                    "\"connect_failures\":%llu,\"queued\":%zu}\n",
+                    static_cast<unsigned long long>(m.offered), static_cast<unsigned long long>(m.published),
+                    static_cast<unsigned long long>(m.acked), static_cast<unsigned long long>(m.resent),
+                    static_cast<unsigned long long>(m.dropped_queue_full), static_cast<unsigned long long>(m.connects),
+                    static_cast<unsigned long long>(m.reconnects), static_cast<unsigned long long>(m.connect_failures),
+                    m.queued);
+    }
     return 0;
 }

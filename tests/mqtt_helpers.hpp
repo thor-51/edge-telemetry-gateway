@@ -21,11 +21,11 @@ namespace etg_test {
 
 class Mosquitto {
 public:
-    Mosquitto() : port_(unused_port()) {
-        const std::string port = std::to_string(port_);
+    Mosquitto() : Mosquitto(unused_port()) {}
+    explicit Mosquitto(std::uint16_t port) : port_(port) {
         char arg0[] = "mosquitto";
         char arg1[] = "-p";
-        std::string p = port;
+        std::string p = std::to_string(port_);
         char* argv[] = {arg0, arg1, p.data(), nullptr};
         posix_spawn_file_actions_t fa;
         posix_spawn_file_actions_init(&fa);
