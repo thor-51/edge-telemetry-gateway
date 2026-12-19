@@ -188,14 +188,28 @@ TEST(EndToEnd, CorruptedFinalFrameIsRecoveredByRetransmit) {
     auto gw = std::make_unique<etg::Gateway>(cfg);
     run_to_completion(*gw);
 
-    ASSERT_TRUE(col.wait_records(etg::proto::kMaxRecords, 5000ms));
+    // This test failed once in ~80 runs under QEMU and could not be
+    // reproduced, so every assertion reports the full state if it fails.
+    auto state = [&] {
+        const auto g = gw->stats();
+        const auto c = col.stats();
+        return "gateway: produced=" + std::to_string(g.produced) + " frames_sent=" + std::to_string(g.frames_sent) +
+               " injected_corruptions=" + std::to_string(g.injected_corruptions) +
+               " ack_timeouts=" + std::to_string(g.ack_timeouts) +
+               " retransmitted=" + std::to_string(g.frames_retransmitted) +
+               " nack_resends=" + std::to_string(g.nack_resends) + " connects=" + std::to_string(g.connects) +
+               " | collector: records=" + std::to_string(c.records) + " frames_ok=" + std::to_string(c.frames_ok) +
+               " crc_errors=" + std::to_string(c.crc_errors) + " header_errors=" + std::to_string(c.header_errors) +
+               " missing=" + std::to_string(c.missing_frames) + " dups=" + std::to_string(c.duplicate_frames);
+    };
+    ASSERT_TRUE(col.wait_records(etg::proto::kMaxRecords, 5000ms)) << state();
     const auto g = gw->stats();
     const auto c = col.stats();
-    EXPECT_EQ(g.injected_corruptions, 1u);
-    EXPECT_GE(g.ack_timeouts, 1u);
-    EXPECT_GE(g.frames_retransmitted, 1u);
-    EXPECT_GE(c.crc_errors, 1u);
-    EXPECT_EQ(c.records, etg::proto::kMaxRecords);
+    EXPECT_EQ(g.injected_corruptions, 1u) << state();
+    EXPECT_GE(g.ack_timeouts, 1u) << state();
+    EXPECT_GE(g.frames_retransmitted, 1u) << state();
+    EXPECT_GE(c.crc_errors, 1u) << state();
+    EXPECT_EQ(c.records, etg::proto::kMaxRecords) << state();
 }
 
 TEST(EndToEnd, TcpReconnectsWhenCollectorComesUpLate) {
