@@ -420,6 +420,13 @@ std::uint64_t proc_status_kib(const char* key) noexcept {
 
 std::uint64_t anon_rss_kib() noexcept { return proc_status_kib("RssAnon"); }
 
+double cpu_seconds() noexcept {
+    rusage ru{};
+    if (::getrusage(RUSAGE_SELF, &ru) != 0) return 0.0;
+    auto secs = [](const timeval& tv) { return static_cast<double>(tv.tv_sec) + static_cast<double>(tv.tv_usec) / 1e6; };
+    return secs(ru.ru_utime) + secs(ru.ru_stime);
+}
+
 std::uint64_t max_rss_kib() noexcept {
     // Prefer VmHWM: on Linux, getrusage's ru_maxrss survives fork+exec, so a
     // process started from a big parent (e.g. a Python harness) would report

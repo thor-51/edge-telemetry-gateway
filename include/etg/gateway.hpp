@@ -152,4 +152,8 @@ std::uint64_t max_rss_kib() noexcept;
 // shared library pages). Linux only; returns 0 elsewhere.
 std::uint64_t anon_rss_kib() noexcept;
 
+// CPU time this process has used so far (user + system, all threads), in
+// seconds. Divided by wall time it is the fraction of one core consumed.
+double cpu_seconds() noexcept;
+
 }  // namespace etg
