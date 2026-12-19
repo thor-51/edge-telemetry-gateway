@@ -1,6 +1,9 @@
 #include "etg/gateway.hpp"
 
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/resource.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -37,6 +40,53 @@ Gateway::Gateway(GatewayConfig cfg) : cfg_(std::move(cfg)), window_(cfg_.window_
     if (cfg_.seed == 0) cfg_.seed = 0x5EED0000ull + cfg_.device_id;
     if (cfg_.session_id == 0) cfg_.session_id = random_session(cfg_.seed);
     cfg_.batch_size = std::clamp<std::size_t>(cfg_.batch_size, 1, proto::kMaxRecords);
+    int fds[2] = {-1, -1};
+    if (::pipe(fds) == 0) {
+        for (int fd : fds) ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+        doorbell_read_.reset(fds[0]);
+        doorbell_write_.reset(fds[1]);
+    }
+}
+
+void Gateway::ring_doorbell() noexcept {
+    if (!doorbell_write_.valid()) return;
+    const std::uint8_t b = 1;
+    // Non-blocking; if the pipe is already full the sender is waking anyway.
+    [[maybe_unused]] const ssize_t n = ::write(doorbell_write_.get(), &b, 1);
+}
+
+void Gateway::idle_wait(std::uint64_t popped, std::size_t need, int sock_fd, std::uint64_t max_wait_us) {
+    // Upper bound on any single wait, as a safety net: even if a wake-up
+    // were lost, the sender re-checks within 10 ms instead of stalling.
+    constexpr std::uint64_t kMaxWaitUs = 10000;
+    if (max_wait_us > kMaxWaitUs) max_wait_us = kMaxWaitUs;
+    if (max_wait_us == 0) return;
+    if (need > 0) {
+        wake_target_.exchange(popped + need, std::memory_order_acq_rel);  // see producer_loop
+        // Re-check after arming: data may have arrived in between.
+        if (ring_.size_approx() >= need || producer_done_.load(std::memory_order_acquire)) {
+            wake_target_.store(0, std::memory_order_relaxed);
+            return;
+        }
+    }
+    if (hard_stop_.load(std::memory_order_acquire)) {
+        wake_target_.store(0, std::memory_order_relaxed);
+        return;
+    }
+    pollfd fds[2] = {{doorbell_read_.get(), POLLIN, 0}, {sock_fd, POLLIN, 0}};
+    const nfds_t n = sock_fd >= 0 ? 2 : 1;
+#if defined(__linux__)
+    timespec ts{};
+    ts.tv_sec = static_cast<time_t>(max_wait_us / 1000000);
+    ts.tv_nsec = static_cast<long>((max_wait_us % 1000000) * 1000);
+    ::ppoll(fds, n, &ts, nullptr);  // microsecond-precise timeout
+#else
+    ::poll(fds, n, static_cast<int>((max_wait_us + 999) / 1000));
+#endif
+    wake_target_.store(0, std::memory_order_relaxed);
+    std::uint8_t sink[64];
+    while (::read(doorbell_read_.get(), sink, sizeof sink) > 0) {
+    }
 }
 
 Gateway::~Gateway() { stop(0); }
@@ -77,6 +127,7 @@ void Gateway::producer_loop() {
     const std::uint64_t start = now_us();
     const double rate = static_cast<double>(cfg_.rate_hz);
     std::uint64_t produced = 0;
+    std::uint64_t pushed = 0;  // readings actually in the ring (excludes drops)
     std::size_t high_water = 0;
 
     while (!stop_producing_.load(std::memory_order_relaxed) &&
@@ -89,21 +140,38 @@ void Gateway::producer_loop() {
             const auto due = static_cast<std::uint64_t>(static_cast<double>(now - start) * rate / 1e6);
             if (produced >= due) {
                 const auto next_at = start + static_cast<std::uint64_t>(static_cast<double>(produced + 1) * 1e6 / rate);
-                const std::uint64_t wait = next_at > now ? std::min<std::uint64_t>(next_at - now, 1000) : 0;
+                // Sleep until the next sample is due (capped so stop() stays
+                // responsive), not in fixed 1 ms steps: at low rates the old
+                // steps were 1,000 wake-ups a second for nothing.
+                const std::uint64_t wait = next_at > now ? std::min<std::uint64_t>(next_at - now, 20000) : 0;
                 if (wait > 0) std::this_thread::sleep_for(std::chrono::microseconds(wait));
                 continue;
             }
         }
 
         const proto::Reading r = bank.next(now);
-        if (!ring_.try_push(r)) {
+        bool in_ring = ring_.try_push(r);
+        if (!in_ring) {
             if (cfg_.overflow == OverflowPolicy::DropNewest) {
                 bump(dropped_overflow_);
             } else {
-                while (!ring_.try_push(r)) {
+                while (!(in_ring = ring_.try_push(r))) {
                     if (stop_producing_.load(std::memory_order_relaxed)) break;
                     std::this_thread::yield();
                 }
+            }
+        }
+        if (in_ring) {
+            ++pushed;
+            // Read-modify-write, not a plain load: it pairs with the exchange
+            // in idle_wait. Both are RMWs on wake_target_, so one reads from
+            // the other. Either we see the sender's target, or the sender's
+            // re-check is ordered after this push and sees it. A plain load
+            // could be reordered before the push and both sides would miss.
+            const std::uint64_t target = wake_target_.fetch_add(0, std::memory_order_acq_rel);
+            if (target != 0 && pushed >= target) {
+                wake_target_.store(0, std::memory_order_relaxed);
+                ring_doorbell();
             }
         }
         ++produced;
@@ -118,6 +186,7 @@ void Gateway::producer_loop() {
         }
     }
     producer_done_.store(true, std::memory_order_release);
+    ring_doorbell();  // let the sender flush the last partial batch now
 }
 
 bool Gateway::poll_acks(Transport& transport, std::uint64_t& last_progress_us) {
@@ -208,7 +277,10 @@ void Gateway::sender_loop() {
     std::uint32_t seq = 0;
     std::uint64_t last_send_us = now_us();
     std::uint64_t last_ack_progress_us = now_us();
+    std::uint64_t popped = 0;  // readings taken from the ring (for idle_wait)
     const std::size_t batch_size = cfg_.batch_size;
+    // While frames are unACKed, an ACK arriving is also a reason to wake.
+    auto ack_socket = [&] { return ack_mode && !window_.empty() ? transport.fd() : -1; };
     const std::uint64_t heartbeat_us = static_cast<std::uint64_t>(cfg_.heartbeat_ms) * 1000;
 
     proto::FrameHeader header;
@@ -235,6 +307,7 @@ void Gateway::sender_loop() {
                 const std::size_t got = ring_.pop_bulk(batch.data() + batch_n, batch_size - batch_n);
                 if (got > 0 && batch_n == 0) batch_started_us = now_us();
                 batch_n += got;
+                popped += got;
             }
             const std::uint64_t now = now_us();
             // Read producer_done before checking emptiness: if it is done and
@@ -286,14 +359,35 @@ void Gateway::sender_loop() {
                     pending = true;
                     pending_is_heartbeat = true;
                 } else if (!ack_mode || window_.empty() || transport.connected()) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    // Nothing to send: sleep until a reading arrives, the
+                    // heartbeat is due, or (ACK mode) an ACK or its timeout.
+                    std::uint64_t wait = 10000;
+                    if (heartbeat_us != 0) wait = std::min(wait, last_send_us + heartbeat_us - now);
+                    if (ack_mode && !window_.empty()) {
+                        const std::uint64_t due = last_ack_progress_us + ack_timeout_us;
+                        wait = std::min<std::uint64_t>(wait, due > now ? due - now : 0);
+                    }
+                    idle_wait(popped, 1, ack_socket(), wait);
                     continue;
                 }
                 // else: unacknowledged frames and no connection; fall through
                 // to reconnect so they get resent.
             } else {
-                // Partial batch: wait a little for more data or the flush deadline.
-                std::this_thread::sleep_for(std::chrono::microseconds(50));
+                // Partial batch. Estimate when the frame will fill from the
+                // rate readings are arriving. If that's soon (high rates), a
+                // short sleep is cheaper than being woken: a doorbell per
+                // frame costs the producer a write() ~15k times a second at
+                // 1M records/s. Otherwise sleep until the frame fills or the
+                // flush deadline, whichever is first.
+                const std::uint64_t due = batch_started_us + cfg_.flush_us;
+                const std::uint64_t since = now - batch_started_us;
+                const std::uint64_t fill_us =
+                    since > 0 ? since * (batch_size - batch_n) / batch_n : 0;  // 0 = no estimate yet
+                if (since < 50 || fill_us < 1000) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                } else {
+                    idle_wait(popped, batch_size - batch_n, ack_socket(), due > now ? due - now : 0);
+                }
                 continue;
             }
         }
@@ -319,8 +413,10 @@ void Gateway::sender_loop() {
         }
 
         if (!pending) {
-            // Window full: wait for ACKs to free a slot.
-            std::this_thread::sleep_for(std::chrono::microseconds(50));
+            // Window full: sleep until an ACK arrives (or the ACK timeout).
+            const std::uint64_t now = now_us();
+            const std::uint64_t due = last_ack_progress_us + ack_timeout_us;
+            idle_wait(popped, 0, transport.fd(), due > now ? due - now : 0);
             continue;
         }
 
@@ -419,6 +515,13 @@ std::uint64_t proc_status_kib(const char* key) noexcept {
 }  // namespace
 
 std::uint64_t anon_rss_kib() noexcept { return proc_status_kib("RssAnon"); }
+
+double cpu_seconds() noexcept {
+    rusage ru{};
+    if (::getrusage(RUSAGE_SELF, &ru) != 0) return 0.0;
+    auto secs = [](const timeval& tv) { return static_cast<double>(tv.tv_sec) + static_cast<double>(tv.tv_usec) / 1e6; };
+    return secs(ru.ru_utime) + secs(ru.ru_stime);
+}
 
 std::uint64_t max_rss_kib() noexcept {
     // Prefer VmHWM: on Linux, getrusage's ru_maxrss survives fork+exec, so a

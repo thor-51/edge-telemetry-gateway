@@ -22,7 +22,7 @@ flowchart LR
     end
 ```
 
-**Threads and ownership.** The producer is the only writer of the ring's head and the sender is the only writer of its tail. Each index sits on its own 64-byte cache line, next to that side's cached copy of the other index, so the threads don't false-share. They synchronize with one acquire/release pair per operation and no locks. All of the sender's working memory (the batch and the frame buffer) is fixed-size `std::array` on its own stack.
+**Threads and ownership.** The producer is the only writer of the ring's head and the sender is the only writer of its tail. Each index sits on its own 64-byte cache line, next to that side's cached copy of the other index, so the threads don't false-share. They synchronize with one acquire/release pair per operation and no locks. When the sender has nothing to do it sleeps in `poll()` until there's a reason to wake (see [CPU cost](#cpu-cost-sleep-until-there-is-work)) instead of polling the ring. All of the sender's working memory (the batch and the frame buffer) is fixed-size `std::array` on its own stack.
 
 **Backpressure.** If the link is slow or down, the sender stops draining and the ring fills. The producer then applies `--overflow`: `drop` keeps sampling and counts what was lost, and `block` slows sampling to the link's pace. Both cases are tested with the link down.
 
@@ -246,6 +246,30 @@ On the M4 the same lock-free ring ranges from 35M to 527M items/s, a **15× spre
 
 The Linux ring numbers swing by up to 4× between runs on the shared VM, so treat them as directional only.
 
+### CPU cost: sleep until there is work
+
+On an edge device, CPU time is battery and heat. `bench/run_cpu.py` runs the gateway at fixed rates for 4 s and reads its CPU time (user + system, all threads) from the kernel when it exits. Each row is the median of 3 runs, with the range in brackets. Linux x86-64 VM; raw numbers in [`bench/results-cpu-linux-x86_64.json`](bench/results-cpu-linux-x86_64.json).
+
+| records/s | before: % of one core | after: % of one core | after: CPU per record |
+|---|---|---|---|
+| 1 | 16.5% (16.2–17.9) | **0.9%** (0.8–1.0) | 9.5 ms |
+| 100 | 18.2% (17.6–18.2) | **2.7%** (2.4–2.7) | 268 µs |
+| 1,000 | 17.5% (17.4–18.0) | **6.9%** (6.8–7.7) | 69 µs |
+| 10,000 | 32.2% (31.5–33.3) | **22.2%** (20.8–23.6) | 22 µs |
+| 100,000 | 43.0% (40.8–44.6) | 46.3% (43.3–46.9) | 4.6 µs |
+| 1,000,000 | 54.1% (52.3–56.2) | 56.9% (55.2–57.9) | 570 ns |
+| unthrottled (~6M) | 147.8% (145.4–148.6) | 147.4% (143.3–148.3) | 238 ns |
+
+**Before**, a gateway sending one reading per second used a sixth of a core doing nothing. Whenever its batch was empty or not yet full, the sender slept 50 µs and checked the ring again: about 20,000 wake-ups a second, whatever the data rate.
+
+**After**, the sender sleeps in `poll()` until there's a reason to wake: enough readings to fill a frame, the flush deadline, the heartbeat, or (in ACK mode) an ACK arriving on the socket. The producer wakes it through a pipe used as a doorbell, and only when the sender has asked to be woken, by publishing how many readings it's waiting for. Most pushes cost the producer one uncontended atomic read-modify-write and no system call. Both sides of that handshake are read-modify-writes on the same atomic, so either the producer sees the request or the sender's re-check sees the new readings: a wake-up can't be lost between them. Every wait also has a 10 ms upper bound as a safety net.
+
+- **Idle cost dropped 18×** (16.5% → 0.9% of a core at 1 record/s), and 2.5× at 1,000 records/s.
+- **No change at 100k records/s and above.** There the frame fills within a millisecond, so the sender keeps its short 50 µs sleeps: being woken by the doorbell once per frame would cost the producer a system call about 15,000 times a second at 1M records/s, which measured worse. The remaining cost at high rates is the work itself plus the producer's pacing sleeps.
+- **Latency and throughput are unchanged.** `run_bench.py` latency percentiles and unthrottled throughput are within run-to-run noise of the old code in every case.
+
+The gateway's JSON summary also reports `cpu_s`, `cpu_pct_of_core` and `cpu_ns_per_record`. To reproduce the comparison, build the previous commit into another directory and run `python3 bench/run_cpu.py --build <that dir>`.
+
 ## Repository layout
 
 ```
@@ -255,7 +279,7 @@ src/           protocol.cpp  transport.cpp  gateway.cpp  collector.cpp  chaos_pr
                mqtt.cpp  mqtt_bridge.cpp  *_main.cpp
 collector/     collector.py               reference collector in Python
 tests/         GoogleTest suites (unit, end-to-end, no-allocation)
-bench/         bench_ring.cpp, run_bench.py, run_window.py, results-*.json
+bench/         bench_ring.cpp, run_bench.py, run_window.py, run_cpu.py, results-*.json
 cmake/         aarch64-linux-gnu.cmake    cross-compilation toolchain
 fuzz/          libFuzzer targets and seed-corpus generator
 scripts/       interop_test.sh

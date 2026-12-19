@@ -70,6 +70,7 @@ public:
     void close_gracefully(int timeout_ms) noexcept;
 
     Proto proto() const noexcept { return proto_; }
+    int fd() const noexcept { return sock_.get(); }  // -1 when not connected
     int last_errno() const noexcept { return last_errno_; }
 
 private:

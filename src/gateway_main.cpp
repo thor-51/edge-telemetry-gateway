@@ -48,6 +48,7 @@ void usage() {
 
 void print_stats_json(const etg::Gateway& gw, double elapsed_s) {
     const etg::GatewayStats s = gw.stats();
+    const double cpu = etg::cpu_seconds();
     std::printf(
         "{\"role\":\"gateway\",\"proto\":\"%s\",\"elapsed_s\":%.3f,\"produced\":%llu,"
         "\"dropped_overflow\":%llu,\"frames_sent\":%llu,\"records_sent\":%llu,\"bytes_sent\":%llu,"
@@ -56,7 +57,8 @@ void print_stats_json(const etg::Gateway& gw, double elapsed_s) {
         "\"injected_corrupt_records\":%llu,\"ring_high_water\":%zu,\"ring_capacity\":%zu,"
         "\"max_rss_kib\":%llu,\"anon_rss_kib\":%llu,\"ack\":%s,\"acks_received\":%llu,"
         "\"frames_retransmitted\":%llu,\"ack_timeouts\":%llu,\"window_full_stalls\":%llu,"
-        "\"nack_resends\":%llu,\"window_frames\":%zu,\"window_kib\":%zu}\n",
+        "\"nack_resends\":%llu,\"window_frames\":%zu,\"window_kib\":%zu,"
+        "\"cpu_s\":%.3f,\"cpu_pct_of_core\":%.2f,\"cpu_ns_per_record\":%.1f}\n",
         etg::to_string(gw.config().proto), elapsed_s, static_cast<unsigned long long>(s.produced),
         static_cast<unsigned long long>(s.dropped_overflow), static_cast<unsigned long long>(s.frames_sent),
         static_cast<unsigned long long>(s.records_sent), static_cast<unsigned long long>(s.bytes_sent),
@@ -71,7 +73,9 @@ void print_stats_json(const etg::Gateway& gw, double elapsed_s) {
         static_cast<unsigned long long>(s.acks_received), static_cast<unsigned long long>(s.frames_retransmitted),
         static_cast<unsigned long long>(s.ack_timeouts), static_cast<unsigned long long>(s.window_full_stalls),
         static_cast<unsigned long long>(s.nack_resends), gw.config().window_frames,
-        gw.config().window_frames * etg::RetransmitWindow::bytes_per_frame() / 1024);
+        gw.config().window_frames * etg::RetransmitWindow::bytes_per_frame() / 1024, cpu,
+        elapsed_s > 0 ? 100.0 * cpu / elapsed_s : 0.0,
+        s.records_sent > 0 ? cpu * 1e9 / static_cast<double>(s.records_sent) : 0.0);
     std::fflush(stdout);
 }
 
