@@ -78,6 +78,10 @@ Either one prints a one-line JSON summary on exit. Some useful variations:
 # Python collector (standard library only)
 python3 collector/collector.py --proto udp --port 9000
 
+# Forward everything the collector accepts to an MQTT broker, then watch it
+./build/etg-collector --proto tcp --port 9000 --mqtt-host 127.0.0.1
+mosquitto_sub -t 'etg/#' -v
+
 # UDP with 5% of frames dropped and 5% corrupted; the collector reports both
 ./build/etg-gateway --proto udp --port 9000 --rate 20000 --duration 5 --drop-rate 0.05 --corrupt-rate 0.05
 
@@ -105,9 +109,25 @@ cmake -S . -B build-arm64 -DCMAKE_TOOLCHAIN_FILE=cmake/aarch64-linux-gnu.cmake
 cmake --build build-arm64 && ctest --test-dir build-arm64
 ```
 
+## MQTT bridge
+
+The collector can forward every data frame it accepts to an MQTT broker (MQTT 3.1.1), so dashboards and IoT tools such as Node-RED, Home Assistant or a cloud IoT hub can consume the data without knowing this project's wire protocol. It's off unless `--mqtt-host` is given.
+
+- **Topic and format:** one message per frame on `<prefix>/<device_id>/telemetry` (default prefix `etg`), as JSON:
+  ```json
+  {"device":1,"session":45843,"seq":0,"records":[
+    {"sensor":1,"kind":"temperature","ts_us":590513423,"value":28.00891}, ...]}
+  ```
+  `device`, `session` and `seq` are carried through, so a consumer can spot duplicates the same way the collector does.
+- **A slow or dead broker never stalls the collector.** A publisher thread owns the MQTT connection. The collector only formats a message and puts it on a bounded queue (`--mqtt-queue`, default 10,000). When the queue is full, the message is dropped and counted, so a broker problem can never slow the collector, or through it, the gateways' ACKs.
+- **Delivery:** `--mqtt-qos 1` (the default) keeps each message in flight until the broker PUBACKs it, and after a reconnect resends anything unacknowledged with the DUP flag. That's the gateway's retransmit window again, one hop further along. `--mqtt-qos 0` is fire-and-forget.
+- **No new dependency:** the client is a small MQTT 3.1.1 implementation in `src/mqtt.cpp`: CONNECT, PUBLISH at QoS 0 and 1, SUBSCRIBE (for tests), keepalive and reconnect.
+
+Tested against a real Mosquitto broker (see Testing). It's also checked with the stock `mosquitto_sub` tool, so it works with MQTT software other than this project's own client.
+
 ## Testing
 
-There are 70 GoogleTest cases in two binaries, plus a cross-language interop script.
+There are 86 GoogleTest cases in two binaries, plus a cross-language interop script.
 
 | area | what is checked |
 |---|---|
@@ -120,6 +140,7 @@ There are 70 GoogleTest cases in two binaries, plus a cross-language interop scr
 | No allocation | Replaces global `operator new` with a counting version and asserts **zero heap allocations** during ring operations, encode/decode, and 500 ms of the full running pipeline (producer, sender, UDP and collector threads). |
 | Chaos | Gateway and collector with `etg-chaos-proxy` between them. With no faults, the proxy is transparent. **Connections aborted every ~200 ms at 50k records/s: with ACKs, 100,000 of 100,000 records arrive exactly once** (9 resets, 9 frames resent). Without ACKs, the same run loses 576 records, one frame in flight per reset. UDP datagrams dropped on the path show up as collector sequence gaps one for one. **Resets and 3% corruption together: 100,000 of 100,000 records exactly once** (9 resets, 51 frames resent by NACK, 18 by the window). With 25 ms each way, throughput stays under one window per round trip. |
 | Interop | `scripts/interop_test.sh` runs the C++ gateway against the Python collector, which was written separately from the spec, including its ACKs and NACKs. Over TCP with 5% corruption, **every record must arrive** (for example, 23 frames corrupted, 23 NACKed by Python and resent by C++, 20,000 of 20,000). Over UDP, the CRC must catch every corrupted frame. |
+| MQTT | **Codec:** exact bytes against the MQTT 3.1.1 spec, including every remaining-length boundary in the spec's table. **Client, against a real Mosquitto:** 200 QoS 0 messages arrive in order, and 50 QoS 1 publishes are each PUBACKed. For keepalive, of two idle clients the broker drops the silent one and keeps the pinging one; removing the ping makes this test fail. **Bridge:** 20,000 of 20,000 records reach a subscriber. With the broker dead, the collector still gets every record at full speed while the bridge queues up to its limit and counts the rest. With the broker starting late, everything queued is delivered. With the broker killed and restarted mid-stream, every message is PUBACKed (8 in-flight messages resent). These tests skip themselves when Mosquitto isn't installed, and CI fails if they skip. |
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on every pull request and on `main`: gcc and clang with `-Werror`, ASan+UBSan and TSan (3 runs each to catch flaky races), valgrind memcheck, the aarch64 cross-build with tests under QEMU, the full suite with and without TSan **natively on ARM64 Linux** (GitHub's `ubuntu-24.04-arm` runners), and the interop test. It also runs the benchmark and posts the results to the job summary. Branch protection requires all of these, except the benchmark, to pass before anything merges into `main`.
 
@@ -217,8 +238,9 @@ The Linux ring numbers swing by up to 4× between runs on the shared VM, so trea
 
 ```
 include/etg/   ring_buffer.hpp  crc32.hpp  protocol.hpp  sensor.hpp  transport.hpp  gateway.hpp  collector.hpp
-               retransmit_window.hpp  chaos_proxy.hpp
-src/           protocol.cpp  transport.cpp  gateway.cpp  collector.cpp  chaos_proxy.cpp  *_main.cpp
+               retransmit_window.hpp  chaos_proxy.hpp  mqtt.hpp  mqtt_bridge.hpp
+src/           protocol.cpp  transport.cpp  gateway.cpp  collector.cpp  chaos_proxy.cpp
+               mqtt.cpp  mqtt_bridge.cpp  *_main.cpp
 collector/     collector.py               reference collector in Python
 tests/         GoogleTest suites (unit, end-to-end, no-allocation)
 bench/         bench_ring.cpp, run_bench.py, run_window.py, results-*.json
@@ -233,7 +255,8 @@ scripts/       interop_test.sh
 - **The window size isn't automatic.** `--window-frames` is set by hand for the link it will run on. Adapting it to the measured round-trip time at run time, the way TCP grows its congestion window, would remove that step, within a fixed memory ceiling.
 - **Weak memory ordering is tested on real ARM on every PR.** QEMU user mode on an x86 host doesn't model ARM's weaker memory ordering, so every PR also runs the full suite, including the ring buffer's two-thread stress tests and ThreadSanitizer, natively on ARM64 Linux. Apple silicon is covered by the weekly macOS workflow and by native runs on an Apple M4. What's still missing is an embedded-class ARM board, such as a Raspberry Pi or a Snapdragon dev kit, where cache sizes and core counts are closer to a real edge device.
 - **The chaos proxy works above TCP.** It delays, aborts and drops at the application level, which is what the ACK window has to handle. It doesn't reproduce packet-level loss inside a TCP connection, which the kernel's own retransmission hides from the application anyway. Kernel-level emulation (`tc netem`) needs a kernel module and root, and wasn't available in every test environment.
-- Stretch goals: an MQTT bridge on the collector, TLS for the TCP link, and a window size that adapts to the measured round-trip time.
+- **The MQTT bridge is plain MQTT 3.1.1 with QoS 0 and 1.** QoS 1 means at-least-once delivery to the broker, so a consumer can see a frame twice after a reconnect and should deduplicate by `(device, session, seq)`. There's no TLS or username/password yet, which a real deployment to a shared broker would need.
+- Stretch goals: TLS (and MQTT authentication) for both links, and a window size that adapts to the measured round-trip time.
 
 ## License
 

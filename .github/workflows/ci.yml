@@ -25,7 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y ninja-build libgtest-dev
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libgtest-dev mosquitto
       - name: Configure
         run: |
           if [ "${{ matrix.compiler }}" = clang ]; then export CXX=clang++; else export CXX=g++; fi
@@ -36,6 +36,12 @@ jobs:
         run: ctest --test-dir build --output-on-failure -j2
       - name: Interop test (C++ gateway -> Python collector)
         run: scripts/interop_test.sh build
+      - name: Broker tests really ran (not skipped)
+        # The MQTT tests skip themselves when Mosquitto is missing; in CI a
+        # skip means the install broke, so fail instead of passing silently.
+        run: |
+          ./build/etg_tests --gtest_filter='MqttClient.*:MqttBridge.*' | tee mqtt.log
+          ! grep -q "SKIPPED" mqtt.log
 
   sanitizers:
     name: sanitizer (${{ matrix.sanitizer }})
@@ -48,7 +54,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y ninja-build libgtest-dev
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libgtest-dev mosquitto
       - name: Lower ASLR entropy for TSan
         # Ubuntu 24.04 runners use 32 bits of mmap randomisation, which older
         # TSan runtimes cannot map around ("unexpected memory mapping").
@@ -75,7 +81,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y ninja-build libgtest-dev valgrind
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libgtest-dev valgrind mosquitto
       - name: Build
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DETG_BUILD_BENCH=OFF
@@ -90,7 +96,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install cross toolchain and QEMU
-        run: sudo apt-get update && sudo apt-get install -y ninja-build g++-aarch64-linux-gnu qemu-user
+        run: sudo apt-get update && sudo apt-get install -y ninja-build g++-aarch64-linux-gnu qemu-user mosquitto
       - name: Configure
         run: >
           cmake -S . -B build-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -118,7 +124,7 @@ jobs:
       - name: Confirm native arm64
         run: uname -m | tee /dev/stderr | grep -qx aarch64
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y ninja-build libgtest-dev
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libgtest-dev mosquitto
       - name: Lower ASLR entropy for TSan
         if: matrix.sanitizer == 'thread'
         run: sudo sysctl vm.mmap_rnd_bits=28

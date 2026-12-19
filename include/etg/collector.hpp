@@ -18,6 +18,10 @@
 #include "etg/transport.hpp"
 
 namespace etg {
+class MqttBridge;
+}
+
+namespace etg {
 
 struct CollectorConfig {
     Proto proto = Proto::Tcp;
@@ -86,6 +90,10 @@ public:
     // Thread-safe snapshot.
     CollectorStats stats() const;
 
+    // Optional: forward every accepted data frame to this bridge (not owned;
+    // set before run()).
+    void set_mqtt_bridge(MqttBridge* bridge) noexcept { bridge_ = bridge; }
+
 private:
     struct SeqState {
         std::uint32_t expected = 0;  // lowest seq not yet received
@@ -104,10 +112,13 @@ private:
     // without it (UDP, which never resends), gaps are skipped at once.
     std::uint32_t on_frame(const proto::DecodedFrame& f, std::uint64_t now, bool hold_gaps,
                            std::vector<std::uint32_t>* nacks);
+    std::uint32_t record_frame(const proto::DecodedFrame& f, std::uint64_t now, bool hold_gaps,
+                               std::vector<std::uint32_t>* nacks, bool& accepted_data);
     void send_control(int fd, std::uint32_t key, proto::FrameType type, std::uint32_t seq);
     bool done(const std::atomic<bool>& stop, std::uint64_t expect, std::uint64_t deadline_us) const;
 
     CollectorConfig cfg_;
+    MqttBridge* bridge_ = nullptr;
     Socket sock_;
     std::uint16_t bound_port_ = 0;
 

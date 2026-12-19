@@ -19,6 +19,7 @@
 #include "etg/chaos_proxy.hpp"
 #include "etg/collector.hpp"
 #include "etg/gateway.hpp"
+#include "etg/mqtt_bridge.hpp"
 
 namespace etg_test {
 
@@ -37,10 +38,12 @@ inline bool wait_until(const std::function<bool()>& pred, std::chrono::milliseco
 class RunningCollector {
 public:
     explicit RunningCollector(etg::Proto proto, std::uint16_t port = 0,
-                              std::size_t max_ahead = etg::CollectorConfig{}.max_ahead)
+                              std::size_t max_ahead = etg::CollectorConfig{}.max_ahead,
+                              etg::MqttBridge* bridge = nullptr)
         : collector_(etg::CollectorConfig{proto, "127.0.0.1", port, max_ahead}) {
         std::string err;
         if (!collector_.open(&err)) throw std::runtime_error("collector open: " + err);
+        collector_.set_mqtt_bridge(bridge);
         thread_ = std::thread([this] { collector_.run(stop_); });
     }
     ~RunningCollector() { shutdown(); }
