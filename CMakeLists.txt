@@ -13,6 +13,7 @@ endif()
 option(ETG_BUILD_TESTS "Build unit and integration tests" ON)
 option(ETG_BUILD_BENCH "Build benchmarks" ON)
 option(ETG_WERROR "Treat warnings as errors" OFF)
+option(ETG_FUZZ "Build libFuzzer targets (requires Clang)" OFF)
 set(ETG_SANITIZER "" CACHE STRING "Sanitizer: address, thread, undefined, or empty")
 
 # ---- warnings and sanitizers ------------------------------------------------
@@ -34,6 +35,16 @@ elseif(ETG_SANITIZER STREQUAL "undefined")
   add_link_options(-fsanitize=undefined)
 elseif(NOT ETG_SANITIZER STREQUAL "")
   message(FATAL_ERROR "Unknown ETG_SANITIZER '${ETG_SANITIZER}'")
+endif()
+
+if(ETG_FUZZ)
+  if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    message(FATAL_ERROR "ETG_FUZZ needs Clang (libFuzzer)")
+  endif()
+  # Coverage instrumentation for everything, plus ASan and UBSan, so the
+  # fuzzer is guided by the library code and catches memory and UB errors.
+  add_compile_options(-fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=all -g)
+  add_link_options(-fsanitize=address,undefined)
 endif()
 
 find_package(Threads REQUIRED)
@@ -111,4 +122,13 @@ if(ETG_BUILD_TESTS)
   # binary only. Every other ASan check stays on.
   gtest_discover_tests(etg_no_alloc_tests DISCOVERY_MODE PRE_TEST
     PROPERTIES TIMEOUT 60 ENVIRONMENT "ASAN_OPTIONS=alloc_dealloc_mismatch=0")
+endif()
+
+# ---- fuzzing ------------------------------------------------------------------
+if(ETG_FUZZ)
+  foreach(target frame stream mqtt)
+    add_executable(fuzz_${target} fuzz/fuzz_${target}.cpp)
+    target_link_libraries(fuzz_${target} PRIVATE etg)
+    target_link_options(fuzz_${target} PRIVATE -fsanitize=fuzzer)
+  endforeach()
 endif()
