@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -31,6 +32,14 @@ struct CollectorConfig {
     // it. Must exceed the largest gateway window in use (a gateway never has
     // more than one window unACKed); the default covers the 4096-frame max.
     std::size_t max_ahead = 4 * 4096;
+    // Mutual TLS (TCP only; nullptr = plaintext). Created once with
+    // tls::Context::create(Role::Server, ...). Every gateway must present a
+    // certificate from the CA whose CN names its device ("etg-device-<id>"),
+    // and may only send frames for that device.
+    std::shared_ptr<const tls::Context> tls;
+    // A connection that hasn't finished its TLS handshake by then is closed,
+    // so idle or slow clients can't pile up.
+    std::uint32_t tls_handshake_timeout_ms = 5000;
 };
 
 struct LatencySummary {
@@ -54,6 +63,11 @@ struct CollectorStats {
     std::uint64_t acks_sent = 0;       // TCP only
     std::uint64_t nacks_sent = 0;      // TCP only
     std::uint64_t gaps_filled = 0;     // TCP: missing frames that arrived later
+    std::uint64_t tls_handshakes = 0;          // completed, with a valid device certificate
+    std::uint64_t tls_handshake_failures = 0;  // rejected: bad/missing cert, protocol error, timeout
+    std::uint64_t tls_handshake_timeouts = 0;  // of those, timed out
+    std::uint64_t identity_violations = 0;     // frames for another device; connection closed
+    std::string last_tls_error;                // why the most recent rejection happened
     std::uint64_t first_record_us = 0;
     std::uint64_t last_record_us = 0;
     LatencySummary latency;
@@ -105,7 +119,12 @@ private:
 
 
 
+    struct Client;
     void run_tcp(const std::atomic<bool>& stop, std::uint64_t expect, std::uint64_t deadline_us);
+    // TCP: decodes bytes from one client, records frames, sends NACKs and
+    // the ACK. Returns false if the client must be disconnected.
+    bool process_bytes(Client& c, const std::uint8_t* data, std::size_t n);
+    void reject_tls(Client& c, std::string why, bool timeout);
     void run_udp(const std::atomic<bool>& stop, std::uint64_t expect, std::uint64_t deadline_us);
     // Records a frame and returns its (device, session) key. With hold_gaps
     // (TCP), a gap is held open and its missing seqs are appended to `nacks`;
@@ -114,7 +133,8 @@ private:
                            std::vector<std::uint32_t>* nacks);
     std::uint32_t record_frame(const proto::DecodedFrame& f, std::uint64_t now, bool hold_gaps,
                                std::vector<std::uint32_t>* nacks, bool& accepted_data);
-    void send_control(int fd, std::uint32_t key, proto::FrameType type, std::uint32_t seq);
+    void send_control(Client& c, std::uint32_t key, proto::FrameType type, std::uint32_t seq);
+    void flush_tls(Client& c);
     bool done(const std::atomic<bool>& stop, std::uint64_t expect, std::uint64_t deadline_us) const;
 
     CollectorConfig cfg_;

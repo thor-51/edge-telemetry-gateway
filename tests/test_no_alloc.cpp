@@ -75,7 +75,10 @@ TEST(NoAlloc, SensorEncodeDecodeAndStreamDecode) {
 // a collector thread on the receiving end. After warm-up, nothing in the
 // process (gateway or collector) allocates.
 TEST(NoAlloc, SteadyStateGatewayPipeline) {
-    etg::Collector collector(etg::CollectorConfig{etg::Proto::Udp, "127.0.0.1", 0});
+    etg::CollectorConfig ccfg;
+    ccfg.proto = etg::Proto::Udp;
+    ccfg.port = 0;
+    etg::Collector collector(ccfg);
     ASSERT_TRUE(collector.open());
     std::atomic<bool> stop{false};
     std::thread col_thread([&] { collector.run(stop); });
