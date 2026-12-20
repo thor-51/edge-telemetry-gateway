@@ -286,6 +286,7 @@ Tested against a real Mosquitto broker (see Testing). It's also checked with the
 | `etg_collector_missing_frames_total`, `_duplicate_frames_total`, `_gaps_filled_total` | Sequence gaps (including ones still open), resends and replays caught, and gaps filled by NACKs. |
 | `etg_collector_crc_errors_total`, `_header_errors_total` | Damaged or malformed frames. |
 | `etg_collector_tls_handshakes_total`, `_tls_handshake_failures_total`, `_identity_violations_total`, `etg_collector_udp_auth_failures_total`, `_udp_unknown_device_total`, `_udp_stale_total` | Security: every refusal, by reason. |
+| `etg_collector_sessions`, `_sessions_evicted_total`, `_sessions_resumed_total`, `_sessions_refused_total` | Device sessions tracked now, freed after the idle timeout, back after being freed, and frames dropped at the `--max-sessions` cap. |
 | `etg_collector_latency_microseconds` | A histogram from a reading being taken to it arriving (buckets 50 µs to 100 ms), so percentiles can be computed over any window. |
 | `etg_device_records_total{device}`, `_frames_total`, `_missing_frames_total`, `_duplicate_frames_total`, `etg_device_last_seen_seconds` | The same, per device. A device's gaps are its own, and the devices add up to the totals. |
 | `etg_sensor_value{device,sensor,kind}` | The latest reading of every sensor: temperature, humidity, pressure, acceleration. |
@@ -299,7 +300,7 @@ The tests check the output against the text format's rules (names, labels, HELP 
 
 ## Testing
 
-There are 158 GoogleTest cases in two binaries, plus a cross-language interop script and a security smoke test that runs the real programs with TLS and with UDP authentication.
+There are 165 GoogleTest cases in two binaries, plus a cross-language interop script and a security smoke test that runs the real programs with TLS and with UDP authentication.
 
 | area | what is checked |
 |---|---|
@@ -498,7 +499,7 @@ demo/          Mosquitto, Prometheus and Grafana configuration, and the dashboar
 
 ## Known limitations and next steps
 
-- **One collector thread.** With `epoll` a single thread handles 5,000 devices at 100,000 readings/s with 10–15% of a core ([measured](#scaling-many-devices-one-collector)), so this is far from the limit, but past that the next step would be several event loops sharing the listening socket (`SO_REUSEPORT`). Sequence state is still never evicted ([G6](docs/THREAT_MODEL.md#open-gaps)).
+- **One collector thread.** With `epoll` a single thread handles 5,000 devices at 100,000 readings/s with 10–15% of a core ([measured](#scaling-many-devices-one-collector)), so this is far from the limit, but past that the next step would be several event loops sharing the listening socket (`SO_REUSEPORT`).
 - **Delivery across a collector restart is at-least-once, not exactly-once.** Frames the old collector received but hadn't acknowledged yet are resent, so the new one can see up to a window's worth of records again. Exactly-once would need the collector to persist its per-session sequence state, for example next to wherever it stores the data.
 - **A corrupted final frame waits for the ACK timeout.** Both collectors NACK a frame the CRC rejects, but a gap only shows up when a later frame arrives. If the last frame of a run is corrupted, nothing reveals it, and it's resent only after the 2 s ACK timeout.
 - **The window size isn't automatic.** `--window-frames` is set by hand for the link it will run on. Adapting it to the measured round-trip time at run time, the way TCP grows its congestion window, would remove that step, within a fixed memory ceiling.
