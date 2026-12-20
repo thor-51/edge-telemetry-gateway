@@ -19,6 +19,8 @@
 namespace etg {
 
 namespace {
+// listen() backlog; the kernel lowers it to its own limit.
+constexpr int kListenBacklog = 4096;
 #if defined(MSG_NOSIGNAL)
 constexpr int kNoSignal = MSG_NOSIGNAL;
 #else
@@ -114,7 +116,17 @@ bool Collector::open(std::string* err) {
         return fail("bind address");
     }
     if (::bind(sock_.get(), reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) return fail("bind");
-    if (cfg_.proto == Proto::Tcp && ::listen(sock_.get(), 16) != 0) return fail("listen");
+    if (cfg_.proto == Proto::Tcp) {
+        // A fleet reconnects all at once after an outage. With a short
+        // backlog the kernel drops the SYNs that don't fit and those devices
+        // retry after 1, 2, 4, 8... seconds: measured with bench/run_scale.py,
+        // a backlog of 16 stretched 1000 TLS devices' reconnect past a minute.
+        // The kernel caps this at its own limit (net.core.somaxconn on Linux,
+        // kern.ipc.somaxconn on macOS).
+        if (::listen(sock_.get(), kListenBacklog) != 0) return fail("listen");
+        // Non-blocking, so the loop can accept everything that is waiting.
+        ::fcntl(sock_.get(), F_SETFL, ::fcntl(sock_.get(), F_GETFL, 0) | O_NONBLOCK);
+    }
 
     socklen_t len = sizeof addr;
     ::getsockname(sock_.get(), reinterpret_cast<sockaddr*>(&addr), &len);
@@ -299,6 +311,10 @@ constexpr std::size_t kMaxQueuedControlBytes = 64 * 1024;
 // Most bytes read from one TLS client per poll round, so one fast client
 // can't starve the rest.
 constexpr std::size_t kMaxTlsReadPerRound = 1024 * 1024;
+// Most connections accepted per poll round: enough to drain a reconnect
+// burst quickly, small enough that connected devices still get served
+// between batches of new ones.
+constexpr int kMaxAcceptsPerRound = 256;
 }  // namespace
 
 void Collector::flush_tls(Client& c) {
@@ -438,9 +454,13 @@ void Collector::run_tcp(const std::atomic<bool>& stop, std::uint64_t expect, std
         const int rc = ::poll(pfds.data(), pfds.size(), busy ? 0 : 50);
         if (rc < 0) continue;
 
-        if (pfds[0].revents & POLLIN) {
+        // Accept everything waiting (up to a cap), not one per round: with one
+        // per round a burst of N connections takes N rounds, each of which
+        // also walks every connected client.
+        for (int a = 0; a < kMaxAcceptsPerRound && (pfds[0].revents & POLLIN); ++a) {
             Socket s(::accept(sock_.get(), nullptr, nullptr));
-            if (s.valid()) {
+            if (!s.valid()) break;  // EAGAIN: nothing left (or an error; retried next round)
+            {
                 set_nosigpipe(s.get());
                 Client c;
                 c.decoder = std::make_unique<proto::StreamDecoder>();

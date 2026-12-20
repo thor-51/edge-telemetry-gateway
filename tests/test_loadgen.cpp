@@ -3,6 +3,8 @@
 // SYNs (which costs each dropped device a retry of 1 s or more).
 #include <gtest/gtest.h>
 
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/resource.h>
 
 #include <atomic>
@@ -101,7 +103,65 @@ TEST(LoadGen, RejectsAnEmptyFleet) {
     EXPECT_NE(err.find("at least one device"), std::string::npos) << err;
 }
 
-// A fleet connecting at once, end to end.
+// A fleet reconnecting at once (after a collector restart or a network
+// outage) must fit in the listen queue: the kernel drops SYNs that don't fit,
+// and each dropped device retries only after a second or more. Measured with
+// bench/run_scale.py: a backlog of 16 stretched 1000 TLS devices' reconnect
+// past a minute. Here the collector's loop isn't running yet, so nothing is
+// accepted and every connection has to wait in the queue. 120 stays under
+// macOS's default limit of 128.
+TEST(Collector, ListenQueueHoldsAReconnectBurst) {
+    constexpr int kConnections = 120;
+    if (!ensure_open_files(2 * kConnections + 64)) GTEST_SKIP() << "open file limit too low";
+    etg::Collector col(RunningCollector::make_config(etg::Proto::Tcp, 0, etg::CollectorConfig{}.max_ahead));
+    std::string err;
+    ASSERT_TRUE(col.open(&err)) << err;
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(col.port());
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    std::vector<int> fds;
+    for (int i = 0; i < kConnections; ++i) {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        ASSERT_GE(fd, 0);
+        ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+        ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr);
+        fds.push_back(fd);
+    }
+    // Connected = writable without error. Well under the first SYN retry (1 s).
+    int connected = 0;
+    const auto deadline = std::chrono::steady_clock::now() + 500ms;
+    std::vector<bool> done(fds.size(), false);
+    while (connected < kConnections && std::chrono::steady_clock::now() < deadline) {
+        for (std::size_t i = 0; i < fds.size(); ++i) {
+            if (done[i]) continue;
+            pollfd p{fds[i], POLLOUT, 0};
+            if (::poll(&p, 1, 0) == 1 && (p.revents & POLLOUT)) {
+                int soerr = 1;
+                socklen_t len = sizeof soerr;
+                ::getsockopt(fds[i], SOL_SOCKET, SO_ERROR, &soerr, &len);
+                if (soerr == 0) {
+                    done[i] = true;
+                    ++connected;
+                }
+            }
+        }
+        std::this_thread::sleep_for(5ms);
+    }
+    EXPECT_EQ(connected, kConnections) << "the listen queue dropped connections";
+
+    // And once the loop runs, it takes them all.
+    std::atomic<bool> stop{false};
+    std::thread loop([&] { col.run(stop); });
+    EXPECT_TRUE(wait_until([&] { return col.stats().connections == static_cast<std::uint64_t>(kConnections); }, 5000ms))
+        << col.stats().connections;
+    stop = true;
+    loop.join();
+    for (const int fd : fds) ::close(fd);
+}
+
+// The same burst through the load generator, end to end.
 TEST(LoadGen, ConnectionBurstDeliversEverything) {
     constexpr std::size_t kDevices = 120;
     if (!ensure_open_files(2 * kDevices + 64)) GTEST_SKIP() << "open file limit too low";
