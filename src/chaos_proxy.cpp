@@ -82,6 +82,14 @@ struct Chunk {
     std::size_t off = 0;
 };
 
+// out = [src, src + n), n > 0. Written as resize + memcpy rather than
+// vector::assign, which GCC 12 at -O3 wrongly reports as possibly passing a
+// null pointer to memmove (-Wnonnull) when the vector starts out empty.
+void copy_into(std::vector<std::uint8_t>& out, const std::uint8_t* src, std::size_t n) {
+    out.resize(n);
+    std::memcpy(out.data(), src, n);
+}
+
 // One direction of a relayed TCP connection.
 struct Direction {
     std::deque<Chunk> queue;
@@ -272,7 +280,7 @@ void ChaosProxy::run_tcp(const std::atomic<bool>& stop) {
             if (n > 0) {
                 Chunk c;
                 c.due_us = read_at + delay_us;
-                c.data.assign(buf.data(), buf.data() + n);
+                copy_into(c.data, buf.data(), static_cast<std::size_t>(n));
                 dir.queued += static_cast<std::size_t>(n);
                 dir.queue.push_back(std::move(c));
             } else if (n == 0) {
@@ -328,7 +336,7 @@ void ChaosProxy::run_udp(const std::atomic<bool>& stop) {
             }
             Chunk c;
             c.due_us = now_us() + delay_us;
-            c.data.assign(buf.data(), buf.data() + n);
+            copy_into(c.data, buf.data(), static_cast<std::size_t>(n));
             queue.push_back(std::move(c));
         }
         if (dropped) {
