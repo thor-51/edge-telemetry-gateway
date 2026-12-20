@@ -502,6 +502,16 @@ void Collector::run_tcp(const std::atomic<bool>& stop, std::uint64_t expect, std
 void Collector::run_udp(const std::atomic<bool>& stop, std::uint64_t expect, std::uint64_t deadline_us) {
     std::array<std::uint8_t, 64 * 1024> buf{};
     auto frame = std::make_unique<proto::DecodedFrame>();
+    std::unique_ptr<udp_auth::Verifier> verifier;
+    if (!cfg_.udp_keys.empty()) {
+        udp_auth::VerifierConfig vc;
+        vc.max_age_ms = cfg_.udp_max_age_ms;
+        vc.max_skew_ms = cfg_.udp_max_skew_ms;
+        // Frames from before this collector started can only be replays:
+        // the sequence state that would have caught them is gone.
+        vc.not_before_ms = udp_auth::wall_clock_ms();
+        verifier = std::make_unique<udp_auth::Verifier>(cfg_.udp_keys, vc);
+    }
 
     while (!done(stop, expect, deadline_us)) {
         pollfd pfd{sock_.get(), POLLIN, 0};
@@ -511,7 +521,30 @@ void Collector::run_udp(const std::atomic<bool>& stop, std::uint64_t expect, std
         for (int i = 0; i < 1024; ++i) {
             const ssize_t n = ::recv(sock_.get(), buf.data(), buf.size(), MSG_DONTWAIT);
             if (n <= 0) break;
-            const auto len = static_cast<std::size_t>(n);
+            auto len = static_cast<std::size_t>(n);
+            if (verifier != nullptr) {
+                // Authenticate first: nothing in an unauthenticated datagram
+                // reaches the decoder or the sequence tracking.
+                std::size_t frame_len = 0;
+                const udp_auth::Verdict v = verifier->verify(buf.data(), len, udp_auth::wall_clock_ms(), frame_len);
+                if (v != udp_auth::Verdict::Ok) {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    stats_.bytes_received += len;
+                    switch (v) {
+                        case udp_auth::Verdict::UnknownDevice: ++stats_.udp_unknown_device; break;
+                        case udp_auth::Verdict::Stale:
+                        case udp_auth::Verdict::Future: ++stats_.udp_stale; break;
+                        case udp_auth::Verdict::Malformed: ++stats_.header_errors; break;
+                        default: ++stats_.udp_auth_failures; break;
+                    }
+                    continue;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    stats_.bytes_received += len - frame_len;  // the trailer; the frame is counted below
+                }
+                len = frame_len;
+            }
             const proto::DecodeStatus st = proto::decode_frame(buf.data(), len, *frame);
             {
                 std::lock_guard<std::mutex> lock(mu_);
