@@ -8,6 +8,8 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include <sys/stat.h>
+
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -153,6 +155,7 @@ private:
         std::FILE* f = std::fopen(p.c_str(), "w");
         PEM_write_PrivateKey(f, key, nullptr, nullptr, 0, nullptr, nullptr);
         std::fclose(f);
+        ::chmod(p.c_str(), 0600);  // private keys must not be readable by others
         return p;
     }
 

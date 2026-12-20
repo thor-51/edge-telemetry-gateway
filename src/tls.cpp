@@ -11,6 +11,7 @@
 
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 
 #include <cerrno>
 #include <cstdint>
@@ -134,6 +135,12 @@ std::shared_ptr<const Context> Context::create(Role role, const Files& files, st
     ERR_clear_error();
     if (files.ca.empty() || files.cert.empty() || files.key.empty()) {
         return fail("TLS needs a CA file, a certificate and a key");
+    }
+    // Same rule as UDP keys (and SSH): a private key that other users can
+    // read or write is refused, rather than used.
+    struct stat st {};
+    if (::stat(files.key.c_str(), &st) == 0 && (st.st_mode & 077) != 0) {
+        return fail("private key " + files.key + " is readable or writable by other users; run chmod 600 on it");
     }
 
     SSL_CTX* raw = SSL_CTX_new(role == Role::Client ? TLS_client_method() : TLS_server_method());
