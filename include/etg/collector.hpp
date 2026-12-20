@@ -7,6 +7,7 @@
 #pragma once
 
 #include <atomic>
+#include <deque>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -48,6 +49,21 @@ struct CollectorConfig {
     std::map<std::uint16_t, udp_auth::Key> udp_keys;
     std::uint64_t udp_max_age_ms = 30000;   // older frames are rejected as replays
     std::uint64_t udp_max_skew_ms = 5000;   // allowed clock difference to devices
+    // Sequence state per (device, session) that has been silent this long
+    // is freed. A connected gateway sends a heartbeat every second, so only
+    // sessions whose gateway is gone (usually restarted, with a new session
+    // id) go idle. A few bytes are kept so a session that does come back
+    // continues where it was (see max_retired_sessions). 0 = never evict.
+    // With UDP keys it must exceed udp_max_age_ms + udp_max_skew_ms.
+    std::uint64_t session_idle_timeout_ms = 10 * 60 * 1000;
+    // Hard cap on live sessions: frames that would open a new one beyond it
+    // are dropped and counted (sessions_refused). Bounds memory even when
+    // sessions are invented faster than they go idle.
+    std::size_t max_sessions = 1u << 18;
+    // Evicted sessions remembered (next expected seq, 8 bytes of state each),
+    // oldest dropped first. A session forgotten here and then resumed is
+    // treated like one first seen by a restarted collector.
+    std::size_t max_retired_sessions = 1u << 18;
     // TCP: how the collector waits for its connections. The default (epoll
     // on Linux, kqueue on macOS) costs per ready socket; Poll costs per open
     // socket and is kept for comparison and portability.
@@ -84,6 +100,11 @@ struct CollectorStats {
     std::uint64_t udp_auth_failures = 0;       // forged, damaged, or signed with the wrong key
     std::uint64_t udp_unknown_device = 0;      // no key for the device it claims to be
     std::uint64_t udp_stale = 0;               // outside the time window (replay or clock skew)
+    std::uint64_t sessions_active = 0;         // sessions with sequence state now (a gauge)
+    std::uint64_t sessions_evicted = 0;        // freed after session_idle_timeout_ms of silence
+    std::uint64_t sessions_resumed = 0;        // evicted, then came back and continued
+    std::uint64_t sessions_forgotten = 0;      // dropped from the evicted list (max_retired_sessions)
+    std::uint64_t sessions_refused = 0;        // frames dropped: would have exceeded max_sessions
     std::uint64_t first_record_us = 0;
     std::uint64_t last_record_us = 0;
     LatencySummary latency;
@@ -166,7 +187,14 @@ private:
         // TCP only: seqs received after a gap, i.e. above `expected`. The
         // cumulative ACK stays at the gap until the missing frame arrives.
         std::unordered_set<std::uint32_t> ahead;
+        std::uint64_t last_us = 0;  // last frame or heartbeat
     };
+    struct Retired {
+        std::uint32_t expected = 0;  // where the session continues
+        std::uint64_t stamp = 0;     // matches its entry in retired_order_
+    };
+    // Frees sessions idle past the timeout; runs at most every sweep interval.
+    void evict_idle(std::uint64_t now);
 
 
 
@@ -198,6 +226,10 @@ private:
     CollectorStats stats_;
     LatencyHistogram latency_;
     std::unordered_map<std::uint32_t, SeqState> seq_;  // key = device_id << 16 | session_id
+    std::unordered_map<std::uint32_t, Retired> retired_;  // evicted sessions, same key
+    std::deque<std::pair<std::uint32_t, std::uint64_t>> retired_order_;  // (key, stamp), oldest first
+    std::uint64_t retired_stamp_ = 0;
+    std::uint64_t next_sweep_us_ = 0;
     std::map<std::uint16_t, DeviceStats> devices_;
 };
 

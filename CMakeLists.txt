@@ -143,7 +143,8 @@ if(ETG_BUILD_TESTS)
     tests/test_mqtt_bridge.cpp
     tests/test_metrics.cpp
     tests/test_loadgen.cpp
-    tests/test_event_loop.cpp)
+    tests/test_event_loop.cpp
+    tests/test_sessions.cpp)
   if(ETG_TLS)
     target_sources(etg_tests PRIVATE tests/test_tls.cpp tests/test_udp_auth.cpp)
   endif()
