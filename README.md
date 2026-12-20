@@ -67,6 +67,7 @@ scripts/make_certs.sh certs 1 2      # a CA, a collector certificate, devices 1 
 | [Benchmarks](docs/BENCHMARKS.md) | Throughput, latency, CPU cost, behaviour under a slow link, and scaling to thousands of devices. |
 | [Testing](docs/TESTING.md) | What each group of tests checks, CI, fuzzing and sanitizers. |
 | [Running it](docs/USAGE.md) | All programs and options, the MQTT bridge, and Prometheus metrics. |
+| [Changelog](CHANGELOG.md) | What each release added. |
 
 ## Repository layout
 
