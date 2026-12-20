@@ -21,6 +21,7 @@
 #include "etg/retransmit_window.hpp"
 #include "etg/ring_buffer.hpp"
 #include "etg/transport.hpp"
+#include "etg/udp_auth.hpp"
 
 namespace etg {
 
@@ -63,6 +64,10 @@ struct GatewayConfig {
     // must match tls_server_name, or `host` if that is empty.
     std::shared_ptr<const tls::Context> tls;
     std::string tls_server_name;
+    // UDP only: authenticate every datagram with this device's key
+    // (HMAC-SHA256, see udp_auth.hpp). The collector must have the same key.
+    bool udp_auth = false;
+    udp_auth::Key udp_key{};
     // Fault injection (for tests and demos).
     double inject_drop_rate = 0.0;     // fraction of frames silently not sent
     double inject_corrupt_rate = 0.0;  // fraction of frames with one bit flipped
