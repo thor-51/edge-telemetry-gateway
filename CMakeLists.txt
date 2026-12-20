@@ -154,7 +154,11 @@ endif()
 
 # ---- fuzzing ------------------------------------------------------------------
 if(ETG_FUZZ)
-  foreach(target frame stream mqtt)
+  set(_fuzz_targets frame stream mqtt)
+  if(ETG_TLS)
+    list(APPEND _fuzz_targets udp_auth)
+  endif()
+  foreach(target ${_fuzz_targets})
     add_executable(fuzz_${target} fuzz/fuzz_${target}.cpp)
     target_link_libraries(fuzz_${target} PRIVATE etg)
     target_link_options(fuzz_${target} PRIVATE -fsanitize=fuzzer)

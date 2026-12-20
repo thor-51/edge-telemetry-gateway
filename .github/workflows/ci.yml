@@ -167,7 +167,7 @@ jobs:
         run: |
           python3 fuzz/make_corpus.py corpus
           mkdir -p findings
-          for t in frame stream mqtt; do
+          for t in frame stream mqtt udp_auth; do
             ./build-fuzz/fuzz_$t corpus/$t -max_total_time=60 -artifact_prefix=findings/ 2>&1 | tail -3
           done
       - name: Upload failing inputs
