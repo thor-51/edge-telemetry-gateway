@@ -15,6 +15,7 @@
 
 #include "etg/clock.hpp"
 #include "etg/gateway.hpp"
+#include "etg/tls.hpp"
 
 namespace {
 
@@ -43,7 +44,13 @@ void usage() {
                  "                      throughput at N x 64 records per round trip (default 64)\n"
                  "  --drop-rate F       inject: fraction of frames not sent (default 0)\n"
                  "  --corrupt-rate F    inject: fraction of frames with a flipped bit (default 0)\n"
-                 "  --stats-interval S  print progress to stderr every S seconds, 0 = off (default 0)\n");
+                 "  --stats-interval S  print progress to stderr every S seconds, 0 = off (default 0)\n"
+                 "Mutual TLS 1.3 (TCP only; all three files or none):\n"
+                 "  --tls-ca FILE       CA the collector's certificate must chain to\n"
+                 "  --tls-cert FILE     this device's certificate (CN etg-device-<device id>)\n"
+                 "  --tls-key FILE      this device's private key\n"
+                 "  --tls-server-name S name or IP the collector's certificate must match\n"
+                 "                      (default: --host)\n");
 }
 
 void print_stats_json(const etg::Gateway& gw, double elapsed_s) {
@@ -58,7 +65,9 @@ void print_stats_json(const etg::Gateway& gw, double elapsed_s) {
         "\"max_rss_kib\":%llu,\"anon_rss_kib\":%llu,\"ack\":%s,\"acks_received\":%llu,"
         "\"frames_retransmitted\":%llu,\"ack_timeouts\":%llu,\"window_full_stalls\":%llu,"
         "\"nack_resends\":%llu,\"window_frames\":%zu,\"window_kib\":%zu,"
-        "\"cpu_s\":%.3f,\"cpu_pct_of_core\":%.2f,\"cpu_ns_per_record\":%.1f}\n",
+        "\"cpu_s\":%.3f,\"cpu_pct_of_core\":%.2f,\"cpu_ns_per_record\":%.1f,"
+        "\"tls\":%s,\"tls_handshakes\":%llu,\"tls_failures\":%llu,\"tls_handshake_us_mean\":%.0f,"
+        "\"tls_handshake_us_max\":%llu}\n",
         etg::to_string(gw.config().proto), elapsed_s, static_cast<unsigned long long>(s.produced),
         static_cast<unsigned long long>(s.dropped_overflow), static_cast<unsigned long long>(s.frames_sent),
         static_cast<unsigned long long>(s.records_sent), static_cast<unsigned long long>(s.bytes_sent),
@@ -75,7 +84,12 @@ void print_stats_json(const etg::Gateway& gw, double elapsed_s) {
         static_cast<unsigned long long>(s.nack_resends), gw.config().window_frames,
         gw.config().window_frames * etg::RetransmitWindow::bytes_per_frame() / 1024, cpu,
         elapsed_s > 0 ? 100.0 * cpu / elapsed_s : 0.0,
-        s.records_sent > 0 ? cpu * 1e9 / static_cast<double>(s.records_sent) : 0.0);
+        s.records_sent > 0 ? cpu * 1e9 / static_cast<double>(s.records_sent) : 0.0,
+        gw.config().tls ? "true" : "false", static_cast<unsigned long long>(s.tls_handshakes),
+        static_cast<unsigned long long>(s.tls_failures),
+        s.tls_handshakes ? static_cast<double>(s.tls_handshake_us_total) / static_cast<double>(s.tls_handshakes)
+                         : 0.0,
+        static_cast<unsigned long long>(s.tls_handshake_us_max));
     std::fflush(stdout);
 }
 
@@ -85,6 +99,7 @@ int main(int argc, char** argv) {
     etg::GatewayConfig cfg;
     double duration_s = 0;
     double stats_interval_s = 0;
+    etg::tls::Files tls_files;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -121,8 +136,37 @@ int main(int argc, char** argv) {
         else if (a == "--drop-rate") cfg.inject_drop_rate = std::atof(val());
         else if (a == "--corrupt-rate") cfg.inject_corrupt_rate = std::atof(val());
         else if (a == "--stats-interval") stats_interval_s = std::atof(val());
+        else if (a == "--tls-ca") tls_files.ca = val();
+        else if (a == "--tls-cert") tls_files.cert = val();
+        else if (a == "--tls-key") tls_files.key = val();
+        else if (a == "--tls-server-name") cfg.tls_server_name = val();
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); usage(); return 2; }
+    }
+
+    if (!tls_files.ca.empty() || !tls_files.cert.empty() || !tls_files.key.empty()) {
+        if (cfg.proto != etg::Proto::Tcp) {
+            std::fprintf(stderr, "etg-gateway: TLS needs --proto tcp\n");
+            return 2;
+        }
+        std::string err;
+        cfg.tls = etg::tls::Context::create(etg::tls::Context::Role::Client, tls_files, &err);
+        if (!cfg.tls) {
+            std::fprintf(stderr, "etg-gateway: %s\n", err.c_str());
+            return 2;
+        }
+        // Fail at startup, not at the collector: a certificate issued for
+        // another device would be rejected on every connection.
+        const int cert_device = etg::tls::device_id_from_cert_file(tls_files.cert, &err);
+        if (cert_device < 0) {
+            std::fprintf(stderr, "etg-gateway: %s: %s\n", tls_files.cert.c_str(), err.c_str());
+            return 2;
+        }
+        if (cert_device != cfg.device_id) {
+            std::fprintf(stderr, "etg-gateway: certificate is for device %d but --device-id is %u\n", cert_device,
+                         cfg.device_id);
+            return 2;
+        }
     }
 
     std::signal(SIGINT, on_signal);
@@ -131,8 +175,8 @@ int main(int argc, char** argv) {
     // The gateway holds the ring buffer inline (128 KiB), so it goes on the
     // heap once at startup rather than on main's stack.
     auto gw = std::make_unique<etg::Gateway>(cfg);
-    std::fprintf(stderr, "etg-gateway: device=%u session=%u %s://%s:%u rate=%u/s window=%zu frames (%zu KiB)\n",
-                 gw->config().device_id, gw->config().session_id, etg::to_string(cfg.proto),
+    std::fprintf(stderr, "etg-gateway: device=%u session=%u %s%s://%s:%u rate=%u/s window=%zu frames (%zu KiB)\n",
+                 gw->config().device_id, gw->config().session_id, etg::to_string(cfg.proto), cfg.tls ? "+tls" : "",
                  cfg.host.c_str(), cfg.port, cfg.rate_hz, gw->config().window_frames,
                  gw->config().window_frames * etg::RetransmitWindow::bytes_per_frame() / 1024);
 
@@ -158,6 +202,9 @@ int main(int argc, char** argv) {
     }
 
     gw->stop(1000);
+    if (gw->stats().tls_failures > 0) {
+        std::fprintf(stderr, "etg-gateway: last TLS failure: %s\n", gw->last_tls_error().c_str());
+    }
     const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     print_stats_json(*gw, elapsed);
     return 0;
