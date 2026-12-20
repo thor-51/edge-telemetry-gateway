@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -280,3 +282,31 @@ TEST(StreamDecoder, NoiseThenValidFramesStillDecode) {
 }
 
 }  // namespace
+
+// ---- Simulated sensors ----------------------------------------------------------
+
+TEST(Sensors, DevicesDifferButAGivenSeedRepeatsExactly) {
+    // Gateways seed their sensors per device. Two devices must not produce
+    // the same curves (on a dashboard they'd sit exactly on top of each
+    // other), while the same seed must give the same readings every run.
+    auto temperatures = [](std::uint64_t seed) {
+        etg::SensorBank bank(6, seed);
+        std::vector<float> out;
+        for (std::uint64_t t = 0; t < 600; ++t) {
+            const etg::proto::Reading r = bank.next(t * 100'000);  // 10 readings a second for 60 s
+            if (r.kind == etg::proto::SensorKind::Temperature) out.push_back(r.value);
+        }
+        return out;
+    };
+    const auto device1 = temperatures(0x5EED0000ull + 1);
+    const auto device2 = temperatures(0x5EED0000ull + 2);
+    EXPECT_EQ(device1, temperatures(0x5EED0000ull + 1)) << "same seed, same readings";
+
+    double max_gap = 0;
+    for (std::size_t i = 0; i < device1.size(); ++i) {
+        max_gap = std::max(max_gap, static_cast<double>(std::abs(device1[i] - device2[i])));
+        EXPECT_GT(device1[i], 15.0f);
+        EXPECT_LT(device1[i], 35.0f);
+    }
+    EXPECT_GT(max_gap, 1.0) << "devices 1 and 2 report near-identical temperatures";
+}
