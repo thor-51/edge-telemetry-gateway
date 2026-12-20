@@ -12,6 +12,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -56,6 +58,11 @@ struct GatewayConfig {
     std::size_t window_frames = kRetransmitFrames;
     int connect_timeout_ms = 1000;
     int send_timeout_ms = 2000;
+    // Mutual TLS (TCP only; nullptr = plaintext). Created once with
+    // tls::Context::create(Role::Client, ...). The collector's certificate
+    // must match tls_server_name, or `host` if that is empty.
+    std::shared_ptr<const tls::Context> tls;
+    std::string tls_server_name;
     // Fault injection (for tests and demos).
     double inject_drop_rate = 0.0;     // fraction of frames silently not sent
     double inject_corrupt_rate = 0.0;  // fraction of frames with one bit flipped
@@ -82,6 +89,10 @@ struct GatewayStats {
     std::uint64_t ack_timeouts = 0;
     std::uint64_t window_full_stalls = 0;   // times sending paused for a full window
     std::uint64_t nack_resends = 0;         // single frames resent on a NACK
+    std::uint64_t tls_handshakes = 0;       // successful TLS handshakes
+    std::uint64_t tls_failures = 0;         // connects that failed in the TLS handshake
+    std::uint64_t tls_handshake_us_total = 0;
+    std::uint64_t tls_handshake_us_max = 0;
 };
 
 class Gateway {
@@ -102,6 +113,8 @@ public:
 
     GatewayStats stats() const noexcept;
     const GatewayConfig& config() const noexcept { return cfg_; }
+    // Why the most recent TLS handshake failed ("" if none has). For logs.
+    std::string last_tls_error() const;
 
 private:
     void producer_loop();
@@ -153,6 +166,10 @@ private:
     std::atomic<std::size_t> ring_high_water_{0};
     std::atomic<std::uint64_t> acks_received_{0}, frames_retransmitted_{0};
     std::atomic<std::uint64_t> ack_timeouts_{0}, window_full_stalls_{0}, nack_resends_{0};
+    std::atomic<std::uint64_t> tls_handshakes_{0}, tls_failures_{0};
+    std::atomic<std::uint64_t> tls_handshake_us_total_{0}, tls_handshake_us_max_{0};
+    mutable std::mutex tls_error_mu_;  // only taken when a handshake fails
+    std::string last_tls_error_;
 
     std::thread producer_;
     std::thread sender_;

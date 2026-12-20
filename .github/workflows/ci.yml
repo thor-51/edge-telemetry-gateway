@@ -25,7 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y ninja-build libgtest-dev mosquitto
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libgtest-dev libssl-dev mosquitto
       - name: Configure
         run: |
           if [ "${{ matrix.compiler }}" = clang ]; then export CXX=clang++; else export CXX=g++; fi
@@ -36,6 +36,8 @@ jobs:
         run: ctest --test-dir build --output-on-failure -j2
       - name: Interop test (C++ gateway -> Python collector)
         run: scripts/interop_test.sh build
+      - name: TLS smoke test (certificate script + command-line flags)
+        run: scripts/tls_smoke_test.sh build
       - name: Broker tests really ran (not skipped)
         # The MQTT tests skip themselves when Mosquitto is missing; in CI a
         # skip means the install broke, so fail instead of passing silently.
@@ -54,7 +56,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y ninja-build libgtest-dev mosquitto
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libgtest-dev libssl-dev mosquitto
       - name: Lower ASLR entropy for TSan
         # Ubuntu 24.04 runners use 32 bits of mmap randomisation, which older
         # TSan runtimes cannot map around ("unexpected memory mapping").
@@ -81,7 +83,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y ninja-build libgtest-dev valgrind mosquitto
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libgtest-dev libssl-dev valgrind mosquitto
       - name: Build
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DETG_BUILD_BENCH=OFF
@@ -97,10 +99,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install cross toolchain and QEMU
         run: sudo apt-get update && sudo apt-get install -y ninja-build g++-aarch64-linux-gnu qemu-user mosquitto
+      # No arm64 OpenSSL in the cross sysroot, so this job also covers the
+      # build without TLS. TLS on ARM runs natively in arm64-native.
       - name: Configure
         run: >
           cmake -S . -B build-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release
-          -DCMAKE_TOOLCHAIN_FILE=cmake/aarch64-linux-gnu.cmake -DETG_WERROR=ON
+          -DCMAKE_TOOLCHAIN_FILE=cmake/aarch64-linux-gnu.cmake -DETG_WERROR=ON -DETG_TLS=OFF
       - name: Build
         run: cmake --build build-arm64
       - name: Check binary architecture
@@ -124,7 +128,7 @@ jobs:
       - name: Confirm native arm64
         run: uname -m | tee /dev/stderr | grep -qx aarch64
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y ninja-build libgtest-dev mosquitto
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libgtest-dev libssl-dev mosquitto
       - name: Lower ASLR entropy for TSan
         if: matrix.sanitizer == 'thread'
         run: sudo sysctl vm.mmap_rnd_bits=28
@@ -153,7 +157,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y ninja-build clang libclang-rt-18-dev
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang libclang-rt-18-dev libssl-dev
       - name: Build fuzz targets (coverage + ASan + UBSan)
         run: |
           CXX=clang++ cmake -S . -B build-fuzz -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -181,13 +185,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y ninja-build
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libssl-dev
       - name: Build
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DETG_BUILD_TESTS=OFF
           cmake --build build
       - name: Run
         run: python3 bench/run_bench.py --build build --duration 3 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: TLS cost
+        run: python3 bench/run_tls.py --build build --duration 2 --repeat 1 | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: bench-results

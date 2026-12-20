@@ -1,0 +1,514 @@
+{
+  "machine": "Linux-6.18.44-fc-v3140-x86_64-with-glibc2.39",
+  "repeat": 3,
+  "duration_s": 4.0,
+  "rows": [
+    {
+      "case": "unthrottled",
+      "plain": {
+        "records_per_s": 7164106.808090774,
+        "cpu_pct_of_core": 145.30950382621572,
+        "latency_p50_us": 1167,
+        "latency_p99_us": 1547,
+        "handshake_us": 0,
+        "max_rss_kib": 6204,
+        "anon_rss_kib": 896,
+        "records_received": 29043289,
+        "records_sent": 29043289,
+        "runs": [
+          {
+            "records_per_s": 7164106.808090774,
+            "cpu_pct_of_core": 148.3195362604835,
+            "latency_p50_us": 1167,
+            "latency_p99_us": 1547,
+            "handshake_us": 0,
+            "max_rss_kib": 6192,
+            "anon_rss_kib": 896,
+            "records_received": 29043289,
+            "records_sent": 29043289
+          },
+          {
+            "records_per_s": 7199583.723797781,
+            "cpu_pct_of_core": 139.64202219482124,
+            "latency_p50_us": 1163,
+            "latency_p99_us": 1540,
+            "handshake_us": 0,
+            "max_rss_kib": 6216,
+            "anon_rss_kib": 896,
+            "records_received": 29194312,
+            "records_sent": 29194312
+          },
+          {
+            "records_per_s": 7136577.882004443,
+            "cpu_pct_of_core": 145.30950382621572,
+            "latency_p50_us": 1175,
+            "latency_p99_us": 1573,
+            "handshake_us": 0,
+            "max_rss_kib": 6204,
+            "anon_rss_kib": 896,
+            "records_received": 28910277,
+            "records_sent": 28910277
+          }
+        ]
+      },
+      "tls": {
+        "records_per_s": 5293948.901505801,
+        "cpu_pct_of_core": 148.76920227216596,
+        "latency_p50_us": 1659,
+        "latency_p99_us": 2210,
+        "handshake_us": 2118,
+        "max_rss_kib": 9964,
+        "anon_rss_kib": 1412,
+        "records_received": 21445787,
+        "records_sent": 21445787,
+        "runs": [
+          {
+            "records_per_s": 5293948.901505801,
+            "cpu_pct_of_core": 146.5191063934831,
+            "latency_p50_us": 1659,
+            "latency_p99_us": 2210,
+            "handshake_us": 3129,
+            "max_rss_kib": 9956,
+            "anon_rss_kib": 1412,
+            "records_received": 21445787,
+            "records_sent": 21445787
+          },
+          {
+            "records_per_s": 5309944.609297725,
+            "cpu_pct_of_core": 148.8595697329377,
+            "latency_p50_us": 1659,
+            "latency_p99_us": 2185,
+            "handshake_us": 1767,
+            "max_rss_kib": 9964,
+            "anon_rss_kib": 1412,
+            "records_received": 21473416,
+            "records_sent": 21473416
+          },
+          {
+            "records_per_s": 5203220.548283527,
+            "cpu_pct_of_core": 148.76920227216596,
+            "latency_p50_us": 1683,
+            "latency_p99_us": 2218,
+            "handshake_us": 2118,
+            "max_rss_kib": 9980,
+            "anon_rss_kib": 1412,
+            "records_received": 21067840,
+            "records_sent": 21067840
+          }
+        ]
+      }
+    },
+    {
+      "case": "1k/s",
+      "plain": {
+        "records_per_s": 999.5004995004996,
+        "cpu_pct_of_core": 4.242582417582418,
+        "latency_p50_us": 1143,
+        "latency_p99_us": 2232,
+        "handshake_us": 0,
+        "max_rss_kib": 6036,
+        "anon_rss_kib": 896,
+        "records_received": 4002,
+        "records_sent": 4002,
+        "runs": [
+          {
+            "records_per_s": 999.5004995004996,
+            "cpu_pct_of_core": 4.242582417582418,
+            "latency_p50_us": 1143,
+            "latency_p99_us": 2232,
+            "handshake_us": 0,
+            "max_rss_kib": 6036,
+            "anon_rss_kib": 896,
+            "records_received": 4002,
+            "records_sent": 4002
+          },
+          {
+            "records_per_s": 999.5004995004996,
+            "cpu_pct_of_core": 4.081318681318682,
+            "latency_p50_us": 1143,
+            "latency_p99_us": 2230,
+            "handshake_us": 0,
+            "max_rss_kib": 6012,
+            "anon_rss_kib": 896,
+            "records_received": 4002,
+            "records_sent": 4002
+          },
+          {
+            "records_per_s": 999.5006242197254,
+            "cpu_pct_of_core": 5.139875156054931,
+            "latency_p50_us": 1156,
+            "latency_p99_us": 2282,
+            "handshake_us": 0,
+            "max_rss_kib": 6112,
+            "anon_rss_kib": 896,
+            "records_received": 4003,
+            "records_sent": 4003
+          }
+        ]
+      },
+      "tls": {
+        "records_per_s": 999.500873471425,
+        "cpu_pct_of_core": 5.804441117764471,
+        "latency_p50_us": 1177,
+        "latency_p99_us": 2314,
+        "handshake_us": 2127,
+        "max_rss_kib": 9840,
+        "anon_rss_kib": 1412,
+        "records_received": 4004,
+        "records_sent": 4004,
+        "runs": [
+          {
+            "records_per_s": 999.0019960079841,
+            "cpu_pct_of_core": 5.804441117764471,
+            "latency_p50_us": 1179,
+            "latency_p99_us": 2353,
+            "handshake_us": 3044,
+            "max_rss_kib": 9800,
+            "anon_rss_kib": 1412,
+            "records_received": 4004,
+            "records_sent": 4004
+          },
+          {
+            "records_per_s": 999.500873471425,
+            "cpu_pct_of_core": 5.875792363364114,
+            "latency_p50_us": 1177,
+            "latency_p99_us": 2314,
+            "handshake_us": 2127,
+            "max_rss_kib": 9928,
+            "anon_rss_kib": 1416,
+            "records_received": 4005,
+            "records_sent": 4005
+          },
+          {
+            "records_per_s": 999.7501873594804,
+            "cpu_pct_of_core": 4.86724956282788,
+            "latency_p50_us": 1154,
+            "latency_p99_us": 2296,
+            "handshake_us": 1782,
+            "max_rss_kib": 9840,
+            "anon_rss_kib": 1412,
+            "records_received": 4002,
+            "records_sent": 4002
+          }
+        ]
+      }
+    },
+    {
+      "case": "10k/s",
+      "plain": {
+        "records_per_s": 9995.512341062078,
+        "cpu_pct_of_core": 16.50451259037646,
+        "latency_p50_us": 1120,
+        "latency_p99_us": 2137,
+        "handshake_us": 0,
+        "max_rss_kib": 6092,
+        "anon_rss_kib": 896,
+        "records_received": 40083,
+        "records_sent": 40083,
+        "runs": [
+          {
+            "records_per_s": 9995.76059850374,
+            "cpu_pct_of_core": 16.451147132169577,
+            "latency_p50_us": 1120,
+            "latency_p99_us": 2135,
+            "handshake_us": 0,
+            "max_rss_kib": 6092,
+            "anon_rss_kib": 896,
+            "records_received": 40083,
+            "records_sent": 40083
+          },
+          {
+            "records_per_s": 9995.512341062078,
+            "cpu_pct_of_core": 16.50451259037646,
+            "latency_p50_us": 1119,
+            "latency_p99_us": 2137,
+            "handshake_us": 0,
+            "max_rss_kib": 6108,
+            "anon_rss_kib": 896,
+            "records_received": 40092,
+            "records_sent": 40092
+          },
+          {
+            "records_per_s": 9990.00999000999,
+            "cpu_pct_of_core": 17.093706293706298,
+            "latency_p50_us": 1125,
+            "latency_p99_us": 2161,
+            "handshake_us": 0,
+            "max_rss_kib": 6048,
+            "anon_rss_kib": 896,
+            "records_received": 40000,
+            "records_sent": 40000
+          }
+        ]
+      },
+      "tls": {
+        "records_per_s": 9996.501749125438,
+        "cpu_pct_of_core": 17.272713643178413,
+        "latency_p50_us": 1125,
+        "latency_p99_us": 2150,
+        "handshake_us": 1721,
+        "max_rss_kib": 9840,
+        "anon_rss_kib": 1412,
+        "records_received": 40087,
+        "records_sent": 40087,
+        "runs": [
+          {
+            "records_per_s": 9996.501749125438,
+            "cpu_pct_of_core": 17.272713643178413,
+            "latency_p50_us": 1125,
+            "latency_p99_us": 2155,
+            "handshake_us": 2128,
+            "max_rss_kib": 9840,
+            "anon_rss_kib": 1416,
+            "records_received": 40006,
+            "records_sent": 40006
+          },
+          {
+            "records_per_s": 9996.260284218399,
+            "cpu_pct_of_core": 17.733358264771873,
+            "latency_p50_us": 1125,
+            "latency_p99_us": 2150,
+            "handshake_us": 1605,
+            "max_rss_kib": 9880,
+            "anon_rss_kib": 1412,
+            "records_received": 40095,
+            "records_sent": 40095
+          },
+          {
+            "records_per_s": 9996.758104738155,
+            "cpu_pct_of_core": 17.21663341645885,
+            "latency_p50_us": 1120,
+            "latency_p99_us": 2139,
+            "handshake_us": 1721,
+            "max_rss_kib": 9836,
+            "anon_rss_kib": 1412,
+            "records_received": 40087,
+            "records_sent": 40087
+          }
+        ]
+      }
+    },
+    {
+      "case": "100k/s",
+      "plain": {
+        "records_per_s": 99958.80149812734,
+        "cpu_pct_of_core": 34.90167290886392,
+        "latency_p50_us": 400,
+        "latency_p99_us": 760,
+        "handshake_us": 0,
+        "max_rss_kib": 6048,
+        "anon_rss_kib": 896,
+        "records_received": 400403,
+        "records_sent": 400403,
+        "runs": [
+          {
+            "records_per_s": 99973.05389221557,
+            "cpu_pct_of_core": 34.48572854291417,
+            "latency_p50_us": 398,
+            "latency_p99_us": 759,
+            "handshake_us": 0,
+            "max_rss_kib": 6104,
+            "anon_rss_kib": 892,
+            "records_received": 400692,
+            "records_sent": 400692
+          },
+          {
+            "records_per_s": 99950.82376435347,
+            "cpu_pct_of_core": 35.3063404892661,
+            "latency_p50_us": 400,
+            "latency_p99_us": 766,
+            "handshake_us": 0,
+            "max_rss_kib": 6028,
+            "anon_rss_kib": 896,
+            "records_received": 400403,
+            "records_sent": 400403
+          },
+          {
+            "records_per_s": 99958.80149812734,
+            "cpu_pct_of_core": 34.90167290886392,
+            "latency_p50_us": 400,
+            "latency_p99_us": 760,
+            "handshake_us": 0,
+            "max_rss_kib": 6048,
+            "anon_rss_kib": 896,
+            "records_received": 400335,
+            "records_sent": 400335
+          }
+        ]
+      },
+      "tls": {
+        "records_per_s": 98916.99604743083,
+        "cpu_pct_of_core": 37.96934288537549,
+        "latency_p50_us": 435,
+        "latency_p99_us": 793,
+        "handshake_us": 1879,
+        "max_rss_kib": 9924,
+        "anon_rss_kib": 1416,
+        "records_received": 400416,
+        "records_sent": 400416,
+        "runs": [
+          {
+            "records_per_s": 98942.93478260869,
+            "cpu_pct_of_core": 38.10508893280632,
+            "latency_p50_us": 435,
+            "latency_p99_us": 793,
+            "handshake_us": 1848,
+            "max_rss_kib": 9924,
+            "anon_rss_kib": 1412,
+            "records_received": 400521,
+            "records_sent": 400521
+          },
+          {
+            "records_per_s": 98902.4209486166,
+            "cpu_pct_of_core": 37.96934288537549,
+            "latency_p50_us": 436,
+            "latency_p99_us": 792,
+            "handshake_us": 1992,
+            "max_rss_kib": 9928,
+            "anon_rss_kib": 1416,
+            "records_received": 400357,
+            "records_sent": 400357
+          },
+          {
+            "records_per_s": 98916.99604743083,
+            "cpu_pct_of_core": 37.16035079051383,
+            "latency_p50_us": 434,
+            "latency_p99_us": 793,
+            "handshake_us": 1879,
+            "max_rss_kib": 9852,
+            "anon_rss_kib": 1416,
+            "records_received": 400416,
+            "records_sent": 400416
+          }
+        ]
+      }
+    },
+    {
+      "case": "1M/s",
+      "plain": {
+        "records_per_s": 999536.5610182182,
+        "cpu_pct_of_core": 46.89531055125966,
+        "latency_p50_us": 122,
+        "latency_p99_us": 258,
+        "handshake_us": 0,
+        "max_rss_kib": 6116,
+        "anon_rss_kib": 896,
+        "records_received": 4005268,
+        "records_sent": 4005268,
+        "runs": [
+          {
+            "records_per_s": 999536.5610182182,
+            "cpu_pct_of_core": 48.241527327177444,
+            "latency_p50_us": 120,
+            "latency_p99_us": 262,
+            "handshake_us": 0,
+            "max_rss_kib": 6100,
+            "anon_rss_kib": 896,
+            "records_received": 4005143,
+            "records_sent": 4005143
+          },
+          {
+            "records_per_s": 999567.7564262542,
+            "cpu_pct_of_core": 46.82670326927876,
+            "latency_p50_us": 129,
+            "latency_p99_us": 258,
+            "handshake_us": 0,
+            "max_rss_kib": 6116,
+            "anon_rss_kib": 896,
+            "records_received": 4005268,
+            "records_sent": 4005268
+          },
+          {
+            "records_per_s": 999159.6408081815,
+            "cpu_pct_of_core": 46.89531055125966,
+            "latency_p50_us": 122,
+            "latency_p99_us": 257,
+            "handshake_us": 0,
+            "max_rss_kib": 6116,
+            "anon_rss_kib": 896,
+            "records_received": 4005631,
+            "records_sent": 4005631
+          }
+        ]
+      },
+      "tls": {
+        "records_per_s": 989453.9392442578,
+        "cpu_pct_of_core": 53.73737648221344,
+        "latency_p50_us": 148,
+        "latency_p99_us": 261,
+        "handshake_us": 1760,
+        "max_rss_kib": 9836,
+        "anon_rss_kib": 1412,
+        "records_received": 4006299,
+        "records_sent": 4006299,
+        "runs": [
+          {
+            "records_per_s": 989104.6913580247,
+            "cpu_pct_of_core": 53.57012345679013,
+            "latency_p50_us": 147,
+            "latency_p99_us": 261,
+            "handshake_us": 1716,
+            "max_rss_kib": 9836,
+            "anon_rss_kib": 1412,
+            "records_received": 4005874,
+            "records_sent": 4005874
+          },
+          {
+            "records_per_s": 989453.9392442578,
+            "cpu_pct_of_core": 53.82183255124722,
+            "latency_p50_us": 148,
+            "latency_p99_us": 260,
+            "handshake_us": 1760,
+            "max_rss_kib": 9896,
+            "anon_rss_kib": 1412,
+            "records_received": 4006299,
+            "records_sent": 4006299
+          },
+          {
+            "records_per_s": 989938.4881422925,
+            "cpu_pct_of_core": 53.73737648221344,
+            "latency_p50_us": 148,
+            "latency_p99_us": 263,
+            "handshake_us": 1990,
+            "max_rss_kib": 9828,
+            "anon_rss_kib": 1416,
+            "records_received": 4007271,
+            "records_sent": 4007271
+          }
+        ]
+      }
+    }
+  ],
+  "handshake_us": [
+    1560,
+    1581,
+    1587,
+    1614,
+    1645,
+    1653,
+    1739,
+    1779,
+    1791,
+    1821,
+    1834,
+    1836,
+    1836,
+    1860,
+    1871,
+    1877,
+    1883,
+    1896,
+    1898,
+    1902,
+    1903,
+    1953,
+    1968,
+    1974,
+    1976,
+    2066,
+    2092,
+    2112,
+    2114,
+    2129
+  ]
+}

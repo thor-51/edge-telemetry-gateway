@@ -4,7 +4,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
+
+#include "etg/tls.hpp"
 
 namespace etg {
 
@@ -47,11 +50,21 @@ public:
     Transport(Proto proto, std::string host, std::uint16_t port, int connect_timeout_ms = 1000,
               int send_timeout_ms = 2000);
 
-    // Opens the socket (and for TCP, completes the handshake within the
-    // timeout). Returns true on success. Safe to call repeatedly.
+    // TCP only: run mutual TLS over the connection. `server_name` is what
+    // the collector's certificate must match (IP or DNS name). Call before
+    // connect().
+    void set_tls(std::shared_ptr<const tls::Context> ctx, std::string server_name);
+    bool tls_enabled() const noexcept { return tls_ctx_ != nullptr; }
+
+    // Opens the socket (and for TCP, completes the TCP and, if enabled, TLS
+    // handshakes within the connect timeout). Returns true on success. Safe
+    // to call repeatedly.
     bool connect();
     bool connected() const noexcept { return sock_.valid(); }
-    void close() noexcept { sock_.reset(); }
+    void close() noexcept {
+        session_.reset();
+        sock_.reset();
+    }
 
     // Sends the whole buffer or fails. On a TCP failure the socket is closed
     // so the caller can reconnect and resend. No heap use.
@@ -73,7 +86,17 @@ public:
     int fd() const noexcept { return sock_.get(); }  // -1 when not connected
     int last_errno() const noexcept { return last_errno_; }
 
+    // TLS: whether the last connect() failed in the TLS handshake (as opposed
+    // to TCP), why, and how long the last successful handshake took.
+    bool last_connect_failed_tls() const noexcept { return tls_failed_; }
+    const std::string& last_tls_error() const noexcept { return tls_error_; }
+    std::uint64_t last_handshake_us() const noexcept { return handshake_us_; }
+    std::string tls_description() const { return session_.describe(); }
+
 private:
+    bool tls_handshake(int fd);
+    SendResult tls_send_all(const std::uint8_t* data, std::size_t len) noexcept;
+
     Proto proto_;
     std::string host_;
     std::uint16_t port_;
@@ -81,6 +104,13 @@ private:
     int send_timeout_ms_;
     Socket sock_;
     int last_errno_ = 0;
+
+    std::shared_ptr<const tls::Context> tls_ctx_;
+    std::string tls_server_name_;
+    tls::Session session_;
+    bool tls_failed_ = false;
+    std::string tls_error_;
+    std::uint64_t handshake_us_ = 0;
 };
 
 // Exponential backoff with jitter for reconnect attempts.

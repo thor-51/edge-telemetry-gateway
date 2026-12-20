@@ -40,7 +40,10 @@ public:
     explicit RunningCollector(etg::Proto proto, std::uint16_t port = 0,
                               std::size_t max_ahead = etg::CollectorConfig{}.max_ahead,
                               etg::MqttBridge* bridge = nullptr)
-        : collector_(etg::CollectorConfig{proto, "127.0.0.1", port, max_ahead}) {
+        : RunningCollector(make_config(proto, port, max_ahead), bridge) {}
+
+    explicit RunningCollector(etg::CollectorConfig cfg, etg::MqttBridge* bridge = nullptr)
+        : collector_(std::move(cfg)) {
         std::string err;
         if (!collector_.open(&err)) throw std::runtime_error("collector open: " + err);
         collector_.set_mqtt_bridge(bridge);
@@ -56,6 +59,15 @@ public:
     etg::CollectorStats stats() const { return collector_.stats(); }
     bool wait_records(std::uint64_t n, std::chrono::milliseconds timeout = 15000ms) const {
         return wait_until([&] { return stats().records >= n; }, timeout);
+    }
+
+    static etg::CollectorConfig make_config(etg::Proto proto, std::uint16_t port, std::size_t max_ahead) {
+        etg::CollectorConfig c;
+        c.proto = proto;
+        c.bind = "127.0.0.1";
+        c.port = port;
+        c.max_ahead = max_ahead;
+        return c;
     }
 
 private:

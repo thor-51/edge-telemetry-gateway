@@ -221,7 +221,47 @@ std::uint32_t Collector::record_frame(const proto::DecodedFrame& f, std::uint64_
     return key;
 }
 
-void Collector::send_control(int fd, std::uint32_t key, proto::FrameType type, std::uint32_t seq) {
+// One TCP connection. With TLS, the handshake runs non-blocking inside the
+// poll loop, and `device_id` is set from the client's certificate.
+struct Collector::Client {
+    Socket sock;
+    tls::Session tls;              // valid only on a TLS connection
+    bool handshaking = false;
+    bool want_write = false;       // TLS asked to be called again when writable
+    bool more_to_read = false;     // TLS: stopped reading before WantRead
+    std::uint64_t accepted_us = 0;
+    int device_id = -1;            // from the certificate; -1 = plaintext, any device
+    std::vector<std::uint8_t> out; // TLS: control frames not yet written
+    std::unique_ptr<proto::StreamDecoder> decoder;
+    std::uint64_t crc_seen = 0, hdr_seen = 0, skip_seen = 0;
+};
+
+namespace {
+// Most control bytes queued per TLS client. ACKs are cumulative, so when a
+// gateway stops reading, dropping new ones loses nothing that the next ACK
+// won't carry; this only bounds memory.
+constexpr std::size_t kMaxQueuedControlBytes = 64 * 1024;
+// Most bytes read from one TLS client per poll round, so one fast client
+// can't starve the rest.
+constexpr std::size_t kMaxTlsReadPerRound = 1024 * 1024;
+}  // namespace
+
+void Collector::flush_tls(Client& c) {
+    c.want_write = false;
+    std::size_t off = 0;
+    while (off < c.out.size()) {
+        std::size_t n = 0;
+        const tls::Io io = c.tls.write(c.out.data() + off, c.out.size() - off, n);
+        off += n;
+        if (io == tls::Io::Ok) continue;
+        if (io == tls::Io::WantWrite) c.want_write = true;
+        if (io == tls::Io::Closed || io == tls::Io::Error) c.sock.reset();
+        break;
+    }
+    c.out.erase(c.out.begin(), c.out.begin() + static_cast<std::ptrdiff_t>(off));
+}
+
+void Collector::send_control(Client& c, std::uint32_t key, proto::FrameType type, std::uint32_t seq) {
     proto::FrameHeader h;
     h.type = type;
     h.device_id = static_cast<std::uint16_t>(key >> 16);
@@ -229,9 +269,22 @@ void Collector::send_control(int fd, std::uint32_t key, proto::FrameType type, s
     h.seq = seq;
     std::array<std::uint8_t, proto::frame_size_for(0)> buf{};
     const std::size_t n = proto::encode_frame(h, nullptr, 0, buf.data(), buf.size());
-    // Never block the collector on a slow gateway. A lost ACK is superseded
-    // by the next one; a lost NACK is covered by the gateway's ACK timeout.
-    if (::send(fd, buf.data(), n, MSG_DONTWAIT | kNoSignal) == static_cast<ssize_t>(n)) {
+    bool sent = false;
+    if (c.tls.valid()) {
+        // A TLS write that can't finish must be retried with the same bytes,
+        // so control frames go through a queue instead of being dropped
+        // half-written. A full queue drops whole frames only.
+        if (c.out.size() + n <= kMaxQueuedControlBytes) {
+            c.out.insert(c.out.end(), buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(n));
+            sent = true;
+            flush_tls(c);
+        }
+    } else {
+        // Never block the collector on a slow gateway. A lost ACK is superseded
+        // by the next one; a lost NACK is covered by the gateway's ACK timeout.
+        sent = ::send(c.sock.get(), buf.data(), n, MSG_DONTWAIT | kNoSignal) == static_cast<ssize_t>(n);
+    }
+    if (sent) {
         std::lock_guard<std::mutex> lock(mu_);
         if (type == proto::FrameType::Ack) {
             ++stats_.acks_sent;
@@ -241,88 +294,203 @@ void Collector::send_control(int fd, std::uint32_t key, proto::FrameType type, s
     }
 }
 
+void Collector::reject_tls(Client& c, std::string why, bool timeout) {
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        ++stats_.tls_handshake_failures;
+        if (timeout) ++stats_.tls_handshake_timeouts;
+        stats_.last_tls_error = std::move(why);
+    }
+    c.tls.reset();
+    c.sock.reset();
+}
+
+bool Collector::process_bytes(Client& c, const std::uint8_t* data, std::size_t n) {
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        stats_.bytes_received += n;
+    }
+    thread_local std::unique_ptr<proto::DecodedFrame> frame = std::make_unique<proto::DecodedFrame>();
+    thread_local std::vector<std::uint32_t> nacks;
+    std::size_t off = 0;
+    bool got_frame = false;
+    bool ok = true;
+    std::uint32_t key = 0;
+    nacks.clear();
+    while (ok && off < n) {
+        off += c.decoder->feed(data + off, n - off);
+        while (c.decoder->next(*frame) == proto::DecodeStatus::Ok) {
+            // A device authenticated by its certificate may only send its
+            // own data. Anything else means a misconfigured or compromised
+            // device: stop listening to this connection altogether.
+            if (c.device_id >= 0 && frame->header.device_id != c.device_id) {
+                std::lock_guard<std::mutex> lock(mu_);
+                ++stats_.identity_violations;
+                stats_.last_tls_error = "frame for device " + std::to_string(frame->header.device_id) +
+                                        " on a connection authenticated as device " +
+                                        std::to_string(c.device_id);
+                ok = false;
+                break;
+            }
+            key = on_frame(*frame, now_us(), true, &nacks);
+            got_frame = true;
+        }
+    }
+    if (ok) {
+        // Ask for each newly missing frame, then one cumulative ACK per read
+        // (not per frame).
+        for (const std::uint32_t m : nacks) send_control(c, key, proto::FrameType::Nack, m);
+        if (got_frame) {
+            std::uint32_t next = 0;
+            bool known = false;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                const auto st = seq_.find(key);
+                if (st != seq_.end()) {
+                    next = st->second.expected;
+                    known = true;
+                }
+            }
+            if (known) send_control(c, key, proto::FrameType::Ack, next);
+        }
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    stats_.crc_errors += c.decoder->crc_errors() - c.crc_seen;
+    stats_.header_errors += c.decoder->header_errors() - c.hdr_seen;
+    stats_.bytes_skipped += c.decoder->bytes_skipped() - c.skip_seen;
+    c.crc_seen = c.decoder->crc_errors();
+    c.hdr_seen = c.decoder->header_errors();
+    c.skip_seen = c.decoder->bytes_skipped();
+    return ok;
+}
+
 void Collector::run_tcp(const std::atomic<bool>& stop, std::uint64_t expect, std::uint64_t deadline_us) {
-    struct Client {
-        Socket sock;
-        std::unique_ptr<proto::StreamDecoder> decoder;
-        std::uint64_t crc_seen = 0, hdr_seen = 0, skip_seen = 0;
-    };
     std::vector<Client> clients;
     std::vector<pollfd> pfds;
     std::array<std::uint8_t, 64 * 1024> buf{};
-    auto frame = std::make_unique<proto::DecodedFrame>();
-    std::vector<std::uint32_t> nacks;
+    const bool use_tls = cfg_.tls != nullptr;
+    const std::uint64_t handshake_timeout_us = static_cast<std::uint64_t>(cfg_.tls_handshake_timeout_ms) * 1000;
 
     while (!done(stop, expect, deadline_us)) {
         pfds.clear();
         pfds.push_back({sock_.get(), POLLIN, 0});
-        for (const auto& c : clients) pfds.push_back({c.sock.get(), POLLIN, 0});
+        bool busy = false;  // a TLS client has decrypted data left over: don't sleep
+        for (const auto& c : clients) {
+            pfds.push_back({c.sock.get(), static_cast<short>(POLLIN | (c.want_write ? POLLOUT : 0)), 0});
+            busy = busy || c.more_to_read;
+        }
 
-        const int rc = ::poll(pfds.data(), pfds.size(), 50);
-        if (rc <= 0) continue;
+        const int rc = ::poll(pfds.data(), pfds.size(), busy ? 0 : 50);
+        if (rc < 0) continue;
 
         if (pfds[0].revents & POLLIN) {
             Socket s(::accept(sock_.get(), nullptr, nullptr));
             if (s.valid()) {
                 set_nosigpipe(s.get());
-                clients.push_back({std::move(s), std::make_unique<proto::StreamDecoder>()});
-                std::lock_guard<std::mutex> lock(mu_);
-                ++stats_.connections;
+                Client c;
+                c.decoder = std::make_unique<proto::StreamDecoder>();
+                if (use_tls) {
+                    ::fcntl(s.get(), F_SETFL, ::fcntl(s.get(), F_GETFL, 0) | O_NONBLOCK);
+                    std::string err;
+                    c.tls = tls::Session::server(*cfg_.tls, s.get(), &err);
+                    c.handshaking = true;
+                    c.accepted_us = now_us();
+                    if (!c.tls.valid()) {
+                        reject_tls(c, err, false);
+                        s.reset();
+                    }
+                }
+                if (s.valid()) {
+                    c.sock = std::move(s);
+                    clients.push_back(std::move(c));
+                    std::lock_guard<std::mutex> lock(mu_);
+                    ++stats_.connections;
+                }
             }
         }
 
         // pfds[i + 1] corresponds to clients[i] as they were before accept.
-        for (std::size_t i = 0; i + 1 < pfds.size(); ++i) {
-            if (!(pfds[i + 1].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+        const std::size_t polled = pfds.size() - 1;
+        for (std::size_t i = 0; i < clients.size(); ++i) {
             Client& c = clients[i];
-            const ssize_t n = ::recv(c.sock.get(), buf.data(), buf.size(), 0);
-            if (n <= 0) {
-                if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-                c.sock.reset();  // peer closed or error; removed below
-                continue;
-            }
-            {
-                std::lock_guard<std::mutex> lock(mu_);
-                stats_.bytes_received += static_cast<std::uint64_t>(n);
-            }
-            std::size_t off = 0;
-            bool got_frame = false;
-            std::uint32_t key = 0;
-            nacks.clear();
-            while (off < static_cast<std::size_t>(n)) {
-                off += c.decoder->feed(buf.data() + off, static_cast<std::size_t>(n) - off);
-                while (c.decoder->next(*frame) == proto::DecodeStatus::Ok) {
-                    key = on_frame(*frame, now_us(), true, &nacks);
-                    got_frame = true;
+            const short revents = i < polled ? pfds[i + 1].revents : 0;
+
+            if (c.handshaking) {
+                if (now_us() - c.accepted_us > handshake_timeout_us) {
+                    reject_tls(c, "TLS handshake timed out", true);
+                    continue;
                 }
-            }
-            // Ask for each newly missing frame, then one cumulative ACK per
-            // read (not per frame).
-            for (const std::uint32_t m : nacks) send_control(c.sock.get(), key, proto::FrameType::Nack, m);
-            if (got_frame) {
-                std::uint32_t next = 0;
-                bool known = false;
+                if (!(revents & (POLLIN | POLLOUT | POLLHUP | POLLERR)) && i < polled) continue;
+                const tls::Io io = c.tls.handshake();
+                if (io == tls::Io::WantRead || io == tls::Io::WantWrite) {
+                    c.want_write = io == tls::Io::WantWrite;
+                    continue;
+                }
+                if (io != tls::Io::Ok) {
+                    reject_tls(c, io == tls::Io::Closed ? "TLS handshake failed: connection closed by peer"
+                                                        : c.tls.error(),
+                               false);
+                    continue;
+                }
+                c.handshaking = false;
+                c.want_write = false;
+                c.device_id = c.tls.peer_device_id();
+                if (c.device_id < 0) {
+                    reject_tls(c, std::string("client certificate CN is not ") + tls::kDeviceCnPrefix + "<id>",
+                               false);
+                    continue;
+                }
                 {
                     std::lock_guard<std::mutex> lock(mu_);
-                    const auto st = seq_.find(key);
-                    if (st != seq_.end()) {
-                        next = st->second.expected;
-                        known = true;
-                    }
+                    ++stats_.tls_handshakes;
                 }
-                if (known) send_control(c.sock.get(), key, proto::FrameType::Ack, next);
+                c.more_to_read = true;  // data may have followed the handshake
             }
-            std::lock_guard<std::mutex> lock(mu_);
-            stats_.crc_errors += c.decoder->crc_errors() - c.crc_seen;
-            stats_.header_errors += c.decoder->header_errors() - c.hdr_seen;
-            stats_.bytes_skipped += c.decoder->bytes_skipped() - c.skip_seen;
-            c.crc_seen = c.decoder->crc_errors();
-            c.hdr_seen = c.decoder->header_errors();
-            c.skip_seen = c.decoder->bytes_skipped();
+
+            if (!c.tls.valid()) {
+                // Plaintext: one recv per readiness, as before.
+                if (!(revents & (POLLIN | POLLHUP | POLLERR))) continue;
+                const ssize_t n = ::recv(c.sock.get(), buf.data(), buf.size(), 0);
+                if (n <= 0) {
+                    if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+                    c.sock.reset();  // peer closed or error; removed below
+                    continue;
+                }
+                if (!process_bytes(c, buf.data(), static_cast<std::size_t>(n))) c.sock.reset();
+                continue;
+            }
+
+            // TLS: decrypted bytes can sit inside OpenSSL where poll() can't
+            // see them, so read until it says WantRead (or the per-round cap).
+            if (revents & POLLOUT) flush_tls(c);
+            if (!(revents & (POLLIN | POLLHUP | POLLERR)) && !c.more_to_read) continue;
+            c.more_to_read = false;
+            std::size_t this_round = 0;
+            while (c.sock.valid()) {
+                if (this_round >= kMaxTlsReadPerRound) {
+                    c.more_to_read = true;
+                    break;
+                }
+                std::size_t got = 0;
+                const tls::Io io = c.tls.read(buf.data(), buf.size(), got);
+                if (io == tls::Io::Ok) {
+                    this_round += got;
+                    if (!process_bytes(c, buf.data(), got)) c.sock.reset();
+                    continue;
+                }
+                if (io == tls::Io::WantWrite) c.want_write = true;
+                if (io == tls::Io::Closed || io == tls::Io::Error) {
+                    c.tls.shutdown();  // answer close_notify; then close
+                    c.sock.reset();
+                }
+                break;
+            }
+            if (c.sock.valid() && !c.out.empty()) flush_tls(c);
         }
 
         for (std::size_t i = 0; i < clients.size();) {
             if (!clients[i].sock.valid()) {
+                clients[i].tls.reset();
                 clients.erase(clients.begin() + static_cast<std::ptrdiff_t>(i));
             } else {
                 ++i;

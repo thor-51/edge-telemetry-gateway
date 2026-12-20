@@ -4,6 +4,8 @@
 
 A small C++17 daemon for an edge device. It samples simulated sensors, buffers readings in a lock-free ring buffer, packs them into a compact binary protocol with sequence numbers and a CRC-32, and ships them over TCP or UDP to a cloud-side collector. The collector exists in C++ and in Python.
 
+The TCP link can run over **mutual TLS 1.3**: every device proves who it is with its own certificate, and the collector only accepts data a device sends as itself ([details](#security-mutual-tls)).
+
 It is written the way embedded code is: fixed-size buffers, no heap allocation on the hot path (a test checks this), RAII ownership of every resource, and explicit byte-level serialization. It builds and passes its tests on x86-64 and on aarch64 under QEMU.
 
 ## Architecture
@@ -57,7 +59,7 @@ The TCP collector uses a streaming decoder with a fixed 4 KiB buffer. It reassem
 
 ## Build and run
 
-Requires CMake ≥ 3.16 and a C++17 compiler. GoogleTest comes from the system when it's installed (`libgtest-dev`); otherwise CMake fetches it from source.
+Requires CMake ≥ 3.16, a C++17 compiler and OpenSSL 3 (Debian/Ubuntu: `apt install libssl-dev`; macOS: `brew install openssl@3`, which CMake finds by itself). OpenSSL is only used for TLS; `-DETG_TLS=OFF` builds without it. GoogleTest comes from the system when it's installed (`libgtest-dev`); otherwise CMake fetches it from source.
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -94,6 +96,13 @@ mosquitto_sub -t 'etg/#' -v
 # every ~500 ms. Watch reconnects climb while the collector misses nothing.
 ./build/etg-chaos-proxy --listen-port 9100 --upstream-port 9000 --delay-ms 25 --reset-every-ms 500
 ./build/etg-gateway --proto tcp --port 9100 --rate 20000 --stats-interval 1
+
+# Mutual TLS: make a CA, a collector certificate and certificates for
+# devices 1 and 2, then run both ends with them
+scripts/make_certs.sh certs 1 2
+./build/etg-collector --port 9000 --tls-ca certs/ca.crt --tls-cert certs/collector.crt --tls-key certs/collector.key
+./build/etg-gateway --port 9000 --device-id 1 --rate 10000 --duration 10 \
+    --tls-ca certs/ca.crt --tls-cert certs/device-1.crt --tls-key certs/device-1.key
 ```
 
 ### Fuzzing
@@ -120,6 +129,58 @@ cmake -S . -B build-arm64 -DCMAKE_TOOLCHAIN_FILE=cmake/aarch64-linux-gnu.cmake
 cmake --build build-arm64 && ctest --test-dir build-arm64
 ```
 
+## Security: mutual TLS
+
+Without TLS, anyone on the network path can read the telemetry, and anyone who can reach the collector can send frames claiming to be any device. With `--tls-*` flags on both ends, the TCP link runs over TLS 1.3 (OpenSSL 3, nothing older allowed), and **both sides authenticate**:
+
+- **The collector only accepts devices with a certificate from the fleet CA.** The certificate's common name says which device it is: `etg-device-<id>`.
+- **A device can only send data as itself.** The collector reads the device id from the certificate, and if a frame claims a different `device_id`, it closes the connection and counts an identity violation. Without this check, one stolen device key would let an attacker write data for the whole fleet.
+- **The gateway only talks to the real collector.** It checks the collector's certificate against the same CA and against the address it dialled (IP or DNS name).
+- **Certificates are limited to their role.** Device certificates are valid only for TLS clients and the collector's only for TLS servers, so a stolen device key can't be used to run a fake collector.
+- **The gateway checks its own certificate at startup.** If `--device-id` doesn't match the certificate, it refuses to start, rather than being rejected on every connection.
+
+`scripts/make_certs.sh` creates a CA, a collector certificate and device certificates (ECDSA P-256) for trying it out.
+
+**What's tested.** Each of these is a test that runs on every PR:
+
+| attempt | result |
+|---|---|
+| device certificate from another CA | collector refuses the handshake (`certificate verify failed`) |
+| expired device certificate | refused (`certificate has expired`) |
+| client with no certificate | refused by the handshake itself (`peer did not return a certificate`) |
+| valid certificate without a device id in its CN | refused after the handshake |
+| device 7's certificate, frames claiming device 3 | connection closed, 0 records accepted, identity violation counted |
+| plaintext gateway → TLS collector | refused, 0 bytes reach the frame decoder |
+| collector certificate from another CA | gateway refuses, sends nothing |
+| collector certificate for another address | gateway refuses (`IP address mismatch`) |
+| device certificate used as a collector | gateway refuses (`unsuitable certificate purpose`) |
+
+The four checks that matter most (client certificate required, device identity, server name, CN format) were each removed in turn to confirm that their test then fails. One of these runs showed a second layer at work: with "client certificate required" switched off, the collector still refused a client without one, because no certificate means no device id. The test now checks that the handshake itself is what refuses it.
+
+**The guarantees still hold with TLS on.** With TLS on, 50,000 of 50,000 records arrive exactly once. Corrupted frames are recovered by NACK as before. A collector restart loses nothing (the reconnect does a full new handshake). With connections aborted every ~200 ms by the chaos proxy, often in the middle of a TLS record, **100,000 of 100,000 records arrive exactly once.**
+
+**Design notes.**
+- **One slow client can't hold up the collector.** Its handshakes run non-blocking inside the same poll loop as everything else, with a timeout (`--tls-handshake-timeout-ms`, default 5 s). A test opens three connections that never speak: a real gateway still delivers 20,000 records in the meantime, and the three are dropped when the timeout passes.
+- **No SIGPIPE.** OpenSSL's socket layer writes with `write()`, which on Linux kills the process with SIGPIPE if the peer has reset the connection. Both sides use a small custom BIO that calls `send(MSG_NOSIGNAL)` instead, the same as the plaintext path, so the library doesn't have to change the process's signal handling.
+- **ACKs over TLS go through a small queue.** A non-blocking TLS write that can't finish must be retried with exactly the same bytes, so the collector can't drop an ACK halfway through as it can with plaintext. It queues control frames per connection (up to 64 KiB) and drops only whole ones when the queue is full. ACKs are cumulative, so the next one covers anything dropped.
+
+**What it costs.** Measured with `python3 bench/run_tls.py` on the Linux VM, median of 3 runs of 4 s each ([raw numbers](bench/results-tls-linux-x86_64.json)):
+
+| rate (records/s) | throughput, plain / TLS | gateway CPU (% of a core), plain / TLS | latency p50 (µs), plain / TLS | p99 (µs), plain / TLS |
+|---|---|---|---|---|
+| unthrottled | 7,164,107 / **5,293,949** | 145.3 / 148.8 | 1,167 / 1,659 | 1,547 / 2,210 |
+| 1,000 | 1,000 / 1,000 | 4.2 / 5.8 | 1,143 / 1,177 | 2,232 / 2,314 |
+| 10,000 | 9,996 / 9,997 | 16.5 / 17.3 | 1,120 / 1,125 | 2,137 / 2,150 |
+| 100,000 | 99,959 / 98,917 | 34.9 / 38.0 | 400 / 435 | 760 / 793 |
+| 1,000,000 | 999,537 / 989,454 | 46.9 / 53.7 | 122 / 148 | 258 / 261 |
+
+- **Unthrottled, TLS costs 26% of the throughput.** The gateway is CPU-bound there, so the cost of encryption shows directly: about 203 → 281 ns of CPU per record.
+- **At fixed rates, it costs little.** CPU goes up by 1–7 points of a core, and median latency by at most 35 µs.
+- **A handshake takes 1.87 ms** (median of 30; max 2.13 ms). It happens on every reconnect, because session resumption isn't implemented yet.
+- **Memory:** the gateway's anonymous memory goes from 0.88 to 1.38 MiB. Peak RSS goes from 6.1 to 9.7 MiB, mostly OpenSSL's shared libraries being mapped in.
+
+**Heap allocations: what the test found.** The no-allocation test was extended to TLS, counting OpenSSL's allocations through its allocator hooks (`CRYPTO_set_mem_functions`) as well as `operator new`. The result: **0 `operator new` calls** in the gateway and collector, but OpenSSL itself makes exactly **4.00 allocations per TLS record**, all 40 bytes. They come from the `WPACKET` helpers in `crypto/packet.c` (OpenSSL 3.0.13), two when the record is written and two when it is read, each freed straight away. Turning off buffer release (`SSL_MODE_RELEASE_BUFFERS`) changes nothing, so they're built into how OpenSSL 3.0 assembles records. So the claim is now precise: **plaintext has zero allocations in steady state; with TLS our code still has none, and OpenSSL has a small, fixed number per record.** The test pins that down (at most 8 per record, at most 64 bytes each), so growth in either would fail it. Removing them entirely would mean giving OpenSSL a fixed-pool allocator, which is a possible next step.
+
 ## MQTT bridge
 
 The collector can forward every data frame it accepts to an MQTT broker (MQTT 3.1.1), so dashboards and IoT tools such as Node-RED, Home Assistant or a cloud IoT hub can consume the data without knowing this project's wire protocol. It's off unless `--mqtt-host` is given.
@@ -138,7 +199,7 @@ Tested against a real Mosquitto broker (see Testing). It's also checked with the
 
 ## Testing
 
-There are 87 GoogleTest cases in two binaries, plus a cross-language interop script.
+There are 105 GoogleTest cases in two binaries, plus a cross-language interop script and a TLS smoke test of the real programs.
 
 | area | what is checked |
 |---|---|
@@ -148,7 +209,8 @@ There are 87 GoogleTest cases in two binaries, plus a cross-language interop scr
 | Stream decoder | Correct frames for read sizes from 1 byte to 100 KB; skips leading garbage; resyncs after a corrupt frame; 200 KB of random noise (with planted magic bytes) yields zero false frames; a fake header at the end of the stream can't hide the real frames behind it. |
 | Retransmit window | Cumulative ACKs release older frames, stale and duplicate ACKs release nothing, slots are reused across wrap-around, and sequence numbers compare correctly across the 32-bit wrap. |
 | End to end | Real gateway and collector over loopback. TCP delivers 50,000 of 50,000 records exactly once. Injected UDP drops show up as sequence gaps. Injected corruption is caught by the CRC (UDP: exact count). **Over TCP, corrupted frames are recovered by NACK: 20,000 of 20,000 records with 5% of frames corrupted** (29 corrupted, 29 resent), while `--no-ack` keeps skipping and counting them. The gateway reconnects when the collector starts late. **A collector restart mid-stream loses no records.** Against a server that reads but never ACKs, the window fills at 64 frames, the ACK timeout fires, and the gateway reconnects and resends the window. With the link down, the gateway drops or blocks as configured. |
-| No allocation | Replaces global `operator new` with a counting version and asserts **zero heap allocations** during ring operations, encode/decode, and 500 ms of the full running pipeline (producer, sender, UDP and collector threads). |
+| No allocation | Replaces global `operator new` with a counting version and asserts **zero heap allocations** during ring operations, encode/decode, and 500 ms of the full running pipeline (producer, sender, UDP and collector threads). With TLS, OpenSSL's allocations are counted too: zero `operator new`, and OpenSSL's per-record allocations are bounded ([details](#security-mutual-tls)). |
+| TLS | Delivery with TLS on: exactly once, NACK recovery, collector restart, and connections aborted mid-record by the chaos proxy. Refusals: wrong CA, expired, no certificate, no device id, a device posing as another, plaintext against TLS and back, an impostor collector, wrong server name, and a device certificate used as a server. Idle connections can't block real ones. The test PKI is built in memory with OpenSSL's API, so each test gets exactly the certificate it needs. `scripts/tls_smoke_test.sh` checks the certificate script and the command-line flags. |
 | Chaos | Gateway and collector with `etg-chaos-proxy` between them. With no faults, the proxy is transparent. **Connections aborted every ~200 ms at 50k records/s: with ACKs, 100,000 of 100,000 records arrive exactly once** (9 resets, 9 frames resent). Without ACKs, the same run loses 576 records, one frame in flight per reset. UDP datagrams dropped on the path show up as collector sequence gaps one for one. **Resets and 3% corruption together: 100,000 of 100,000 records exactly once** (9 resets, 51 frames resent by NACK, 18 by the window). With 25 ms each way, throughput stays under one window per round trip. |
 | Interop | `scripts/interop_test.sh` runs the C++ gateway against the Python collector, which was written separately from the spec, including its ACKs and NACKs. Over TCP with 5% corruption, **every record must arrive** (for example, 23 frames corrupted, 23 NACKed by Python and resent by C++, 20,000 of 20,000). Over UDP, the CRC must catch every corrupted frame. |
 | MQTT | **Codec:** exact bytes against the MQTT 3.1.1 spec, including every remaining-length boundary in the spec's table. **Client, against a real Mosquitto:** 200 QoS 0 messages arrive in order, and 50 QoS 1 publishes are each PUBACKed. For keepalive, of two idle clients the broker drops the silent one and keeps the pinging one; removing the ping makes this test fail. **Bridge:** 20,000 of 20,000 records reach a subscriber. With the broker dead, the collector still gets every record at full speed while the bridge queues up to its limit and counts the rest. With the broker starting late, everything queued is delivered. With the broker killed and restarted mid-stream, every message is PUBACKed (8 in-flight messages resent). These tests skip themselves when Mosquitto isn't installed, and CI fails if they skip. |
@@ -274,15 +336,15 @@ The gateway's JSON summary also reports `cpu_s`, `cpu_pct_of_core` and `cpu_ns_p
 
 ```
 include/etg/   ring_buffer.hpp  crc32.hpp  protocol.hpp  sensor.hpp  transport.hpp  gateway.hpp  collector.hpp
-               retransmit_window.hpp  chaos_proxy.hpp  mqtt.hpp  mqtt_bridge.hpp
+               retransmit_window.hpp  chaos_proxy.hpp  mqtt.hpp  mqtt_bridge.hpp  tls.hpp
 src/           protocol.cpp  transport.cpp  gateway.cpp  collector.cpp  chaos_proxy.cpp
-               mqtt.cpp  mqtt_bridge.cpp  *_main.cpp
+               mqtt.cpp  mqtt_bridge.cpp  tls.cpp  *_main.cpp
 collector/     collector.py               reference collector in Python
 tests/         GoogleTest suites (unit, end-to-end, no-allocation)
 bench/         bench_ring.cpp, run_bench.py, run_window.py, run_cpu.py, results-*.json
 cmake/         aarch64-linux-gnu.cmake    cross-compilation toolchain
 fuzz/          libFuzzer targets and seed-corpus generator
-scripts/       interop_test.sh
+scripts/       interop_test.sh  make_certs.sh  tls_smoke_test.sh
 ```
 
 ## Known limitations and next steps
@@ -293,7 +355,9 @@ scripts/       interop_test.sh
 - **Weak memory ordering is tested on real ARM on every PR.** QEMU user mode on an x86 host doesn't model ARM's weaker memory ordering, so every PR also runs the full suite, including the ring buffer's two-thread stress tests and ThreadSanitizer, natively on ARM64 Linux. Apple silicon is covered by the weekly macOS workflow and by native runs on an Apple M4. What's still missing is an embedded-class ARM board, such as a Raspberry Pi or a Snapdragon dev kit, where cache sizes and core counts are closer to a real edge device.
 - **The chaos proxy works above TCP.** It delays, aborts and drops at the application level, which is what the ACK window has to handle. It doesn't reproduce packet-level loss inside a TCP connection, which the kernel's own retransmission hides from the application anyway. Kernel-level emulation (`tc netem`) needs a kernel module and root, and wasn't available in every test environment.
 - **The MQTT bridge is plain MQTT 3.1.1 with QoS 0 and 1.** QoS 1 means at-least-once delivery to the broker, so a consumer can see a frame twice after a reconnect and should deduplicate by `(device, session, seq)`. There's no TLS or username/password yet, which a real deployment to a shared broker would need.
-- Stretch goals: TLS (and MQTT authentication) for both links, and a window size that adapts to the measured round-trip time.
+- **TLS has no certificate revocation yet.** A device certificate can't be revoked on its own; cutting off one device means a new CA, or a short certificate lifetime. A CRL check is a small addition. There's also no session resumption, so every reconnect pays a full handshake (about 1.9 ms).
+- **TLS covers the TCP link only.** UDP frames are still unauthenticated, the Python collector and the MQTT bridge speak plaintext, and a flood of connections can still make the collector do handshake work. Authenticating UDP frames is the next step.
+- Stretch goals: authenticated UDP frames, TLS and authentication for MQTT, and a window size that adapts to the measured round-trip time.
 
 ## License
 

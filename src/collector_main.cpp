@@ -13,6 +13,7 @@
 
 #include "etg/collector.hpp"
 #include "etg/mqtt_bridge.hpp"
+#include "etg/tls.hpp"
 
 namespace {
 
@@ -27,6 +28,12 @@ void usage() {
                  "  --port P          port, 0 = ephemeral (default 9000)\n"
                  "  --expect N        exit after N records (default 0 = run until signal)\n"
                  "  --duration S      exit after S seconds (default 0 = no limit)\n"
+                 "Mutual TLS 1.3 (TCP only; all three files or none):\n"
+                 "  --tls-ca FILE     CA that gateway certificates must chain to\n"
+                 "  --tls-cert FILE   this collector's certificate\n"
+                 "  --tls-key FILE    this collector's private key\n"
+                 "  --tls-handshake-timeout-ms MS  drop connections that don't finish the\n"
+                 "                    handshake in time (default 5000)\n"
                  "MQTT bridge (off unless --mqtt-host is given):\n"
                  "  --mqtt-host H         broker host\n"
                  "  --mqtt-port P         broker port (default 1883)\n"
@@ -44,6 +51,7 @@ int main(int argc, char** argv) {
     double duration_s = 0;
     etg::MqttBridgeConfig mqtt;
     std::string mqtt_host;
+    etg::tls::Files tls_files;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -61,6 +69,12 @@ int main(int argc, char** argv) {
         else if (a == "--port") cfg.port = static_cast<std::uint16_t>(std::atoi(val()));
         else if (a == "--expect") expect = std::strtoull(val(), nullptr, 10);
         else if (a == "--duration") duration_s = std::atof(val());
+        else if (a == "--tls-ca") tls_files.ca = val();
+        else if (a == "--tls-cert") tls_files.cert = val();
+        else if (a == "--tls-key") tls_files.key = val();
+        else if (a == "--tls-handshake-timeout-ms") {
+            cfg.tls_handshake_timeout_ms = static_cast<std::uint32_t>(std::strtoul(val(), nullptr, 10));
+        }
         else if (a == "--mqtt-host") mqtt_host = val();
         else if (a == "--mqtt-port") mqtt.client.port = static_cast<std::uint16_t>(std::atoi(val()));
         else if (a == "--mqtt-qos") mqtt.qos = static_cast<std::uint8_t>(std::atoi(val()) ? 1 : 0);
@@ -69,6 +83,19 @@ int main(int argc, char** argv) {
         else if (a == "--mqtt-queue") mqtt.queue_limit = static_cast<std::size_t>(std::strtoull(val(), nullptr, 10));
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); usage(); return 2; }
+    }
+
+    if (!tls_files.ca.empty() || !tls_files.cert.empty() || !tls_files.key.empty()) {
+        if (cfg.proto != etg::Proto::Tcp) {
+            std::fprintf(stderr, "etg-collector: TLS needs --proto tcp\n");
+            return 2;
+        }
+        std::string err;
+        cfg.tls = etg::tls::Context::create(etg::tls::Context::Role::Server, tls_files, &err);
+        if (!cfg.tls) {
+            std::fprintf(stderr, "etg-collector: %s\n", err.c_str());
+            return 2;
+        }
     }
 
     std::signal(SIGINT, on_signal);
@@ -80,8 +107,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "etg-collector: %s\n", err.c_str());
         return 1;
     }
-    std::fprintf(stderr, "etg-collector: listening %s://%s:%u\n", etg::to_string(cfg.proto), cfg.bind.c_str(),
-                 collector.port());
+    std::fprintf(stderr, "etg-collector: listening %s://%s:%u%s\n", etg::to_string(cfg.proto), cfg.bind.c_str(),
+                 collector.port(), cfg.tls ? " (mutual TLS 1.3, client certificates required)" : "");
 
     std::unique_ptr<etg::MqttBridge> bridge;
     if (!mqtt_host.empty()) {
@@ -105,7 +132,9 @@ int main(int argc, char** argv) {
         "\"frames_ok\":%llu,\"records\":%llu,\"heartbeats\":%llu,\"crc_errors\":%llu,"
         "\"header_errors\":%llu,\"bytes_skipped\":%llu,\"duplicate_frames\":%llu,\"missing_frames\":%llu,\"acks_sent\":%llu,\"nacks_sent\":%llu,\"gaps_filled\":%llu,"
         "\"records_per_s\":%.1f,\"latency_us\":{\"count\":%llu,\"mean\":%.1f,\"p50\":%llu,\"p90\":%llu,"
-        "\"p99\":%llu,\"p999\":%llu,\"max\":%llu,\"over_range\":%llu}}\n",
+        "\"p99\":%llu,\"p999\":%llu,\"max\":%llu,\"over_range\":%llu},"
+        "\"tls\":%s,\"tls_handshakes\":%llu,\"tls_handshake_failures\":%llu,\"tls_handshake_timeouts\":%llu,"
+        "\"identity_violations\":%llu}\n",
         etg::to_string(cfg.proto), static_cast<unsigned long long>(s.connections),
         static_cast<unsigned long long>(s.bytes_received), static_cast<unsigned long long>(s.frames_ok),
         static_cast<unsigned long long>(s.records), static_cast<unsigned long long>(s.heartbeats),
@@ -117,7 +146,11 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(s.latency.p50_us), static_cast<unsigned long long>(s.latency.p90_us),
         static_cast<unsigned long long>(s.latency.p99_us), static_cast<unsigned long long>(s.latency.p999_us),
         static_cast<unsigned long long>(s.latency.max_us),
-        static_cast<unsigned long long>(s.latency.over_range));
+        static_cast<unsigned long long>(s.latency.over_range), cfg.tls ? "true" : "false",
+        static_cast<unsigned long long>(s.tls_handshakes), static_cast<unsigned long long>(s.tls_handshake_failures),
+        static_cast<unsigned long long>(s.tls_handshake_timeouts),
+        static_cast<unsigned long long>(s.identity_violations));
+    if (!s.last_tls_error.empty()) std::fprintf(stderr, "etg-collector: last TLS rejection: %s\n", s.last_tls_error.c_str());
     if (bridge) {
         const etg::MqttBridgeStats m = bridge->stats();
         std::printf("{\"role\":\"mqtt-bridge\",\"offered\":%llu,\"published\":%llu,\"acked\":%llu,"
