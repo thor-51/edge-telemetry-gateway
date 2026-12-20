@@ -13,6 +13,13 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Explicit bash, so every step runs with -eo pipefail. Without it GitHub
+# uses plain "bash -e", and in "check | tee summary" a failing check is
+# hidden behind tee's success.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build-test:
     name: build + test (${{ matrix.compiler }})
@@ -110,7 +117,10 @@ jobs:
       - name: Build
         run: cmake --build build-arm64
       - name: Check binary architecture
-        run: file build-arm64/etg-gateway | tee /dev/stderr | grep -q "ARM aarch64"
+        run: |
+          out="$(file build-arm64/etg-gateway)"
+          echo "$out"
+          [[ "$out" == *"ARM aarch64"* ]]
       - name: Tests under qemu-aarch64
         run: ctest --test-dir build-arm64 --output-on-failure -j2
 
@@ -128,7 +138,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Confirm native arm64
-        run: uname -m | tee /dev/stderr | grep -qx aarch64
+        run: |
+          arch="$(uname -m)"
+          echo "$arch"
+          [ "$arch" = aarch64 ]
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y ninja-build libgtest-dev libssl-dev mosquitto
       - name: Lower ASLR entropy for TSan

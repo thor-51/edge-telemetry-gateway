@@ -22,6 +22,13 @@ on:
     - cron: "37 21 * * 0"   # Sundays 21:37 UTC
   workflow_dispatch:
 
+# Explicit bash, so every step runs with -eo pipefail. Without it GitHub
+# uses plain "bash -e", and in "check | tee summary" a failing check is
+# hidden behind tee's success.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   macos-arm64:
     name: macOS Apple silicon (${{ matrix.sanitizer || 'release' }})
