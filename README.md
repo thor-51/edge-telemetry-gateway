@@ -86,6 +86,10 @@ Either one prints a one-line JSON summary on exit. Without credentials both refu
 # Python collector (standard library only, no authentication, so --insecure is required)
 python3 collector/collector.py --insecure --proto udp --port 9000
 
+# Serve Prometheus metrics, then look at them
+./build/etg-collector --insecure --proto tcp --port 9000 --metrics-port 9200
+curl -s http://127.0.0.1:9200/metrics | grep etg_device_records_total
+
 # Forward everything the collector accepts to an MQTT broker, then watch it
 ./build/etg-collector --insecure --proto tcp --port 9000 --mqtt-host 127.0.0.1
 mosquitto_sub -t 'etg/#' -v
@@ -250,9 +254,30 @@ The collector can forward every data frame it accepts to an MQTT broker (MQTT 3.
 
 Tested against a real Mosquitto broker (see Testing). It's also checked with the stock `mosquitto_sub` tool, so it works with MQTT software other than this project's own client.
 
+## Monitoring: Prometheus metrics
+
+`--metrics-port 9200` makes the collector serve [Prometheus](https://prometheus.io) metrics at `http://127.0.0.1:9200/metrics`:
+
+| metric | what it shows |
+|---|---|
+| `etg_collector_records_total`, `_frames_total`, `_bytes_received_total` | Throughput, as counters to take a `rate()` of. |
+| `etg_collector_missing_frames_total`, `_duplicate_frames_total`, `_gaps_filled_total` | Sequence gaps (including ones still open), resends and replays caught, and gaps filled by NACKs. |
+| `etg_collector_crc_errors_total`, `_header_errors_total` | Damaged or malformed frames. |
+| `etg_collector_tls_handshakes_total`, `_tls_handshake_failures_total`, `_identity_violations_total`, `etg_collector_udp_auth_failures_total`, `_udp_unknown_device_total`, `_udp_stale_total` | Security: every refusal, by reason. |
+| `etg_collector_latency_microseconds` | A histogram from a reading being taken to it arriving (buckets 50 µs to 100 ms), so percentiles can be computed over any window. |
+| `etg_device_records_total{device}`, `_frames_total`, `_missing_frames_total`, `_duplicate_frames_total`, `etg_device_last_seen_seconds` | The same, per device. A device's gaps are its own, and the devices add up to the totals. |
+| `etg_sensor_value{device,sensor,kind}` | The latest reading of every sensor: temperature, humidity, pressure, acceleration. |
+| `etg_mqtt_*` | The MQTT bridge, when one is configured: published, acknowledged, resent, dropped, queued. |
+
+- **It can't slow the collector down.** The server has its own thread and handles one request at a time, dropping a client that doesn't send its request within 2 s. A snapshot briefly holds the collector's lock, so the output is rendered at most once a second and cached in between. Measured on the VM: scraping in a tight loop (about 250 requests a second) costs the collector the same throughput whether it hits `/metrics` or a page that never touches the lock, so what's left is just the scraping client competing for CPU. Before the cache, `/metrics` cost up to 24% of throughput under the same load.
+- **It is local by default.** The metrics include device ids and live readings, so the server binds to `127.0.0.1` unless `--metrics-bind` says otherwise, and it has no authentication of its own (see the [threat model](docs/THREAT_MODEL.md#open-gaps)).
+- **It allocates nothing in steady state on the collector's side.** Per-device numbers are updated in the loop that already handles each record; table entries are only created when a device or sensor first appears, and sensor ids above 255 aren't tracked, so one device can't grow the table without limit.
+
+The tests check the output against the text format's rules (names, labels, HELP and TYPE for every family, no duplicate series, counters ending in `_total`, cumulative histogram buckets ending in `+Inf` = count), that per-device numbers add up to the totals in a live run, that gaps are charged to the device that had them, and that a silent client can't tie up the server. Each of those was checked by breaking the code on purpose and watching the test fail.
+
 ## Testing
 
-There are 121 GoogleTest cases in two binaries, plus a cross-language interop script and a security smoke test that runs the real programs with TLS and with UDP authentication.
+There are 129 GoogleTest cases in two binaries, plus a cross-language interop script and a security smoke test that runs the real programs with TLS and with UDP authentication.
 
 | area | what is checked |
 |---|---|
@@ -268,6 +293,7 @@ There are 121 GoogleTest cases in two binaries, plus a cross-language interop sc
 | Interop | `scripts/interop_test.sh` runs the C++ gateway against the Python collector, which was written separately from the spec, including its ACKs and NACKs. Over TCP with 5% corruption, **every record must arrive** (for example, 23 frames corrupted, 23 NACKed by Python and resent by C++, 20,000 of 20,000). Over UDP, the CRC must catch every corrupted frame. |
 | MQTT | **Codec:** exact bytes against the MQTT 3.1.1 spec, including every remaining-length boundary in the spec's table. **Client, against a real Mosquitto:** 200 QoS 0 messages arrive in order, and 50 QoS 1 publishes are each PUBACKed. For keepalive, of two idle clients the broker drops the silent one and keeps the pinging one; removing the ping makes this test fail. **Bridge:** 20,000 of 20,000 records reach a subscriber. With the broker dead, the collector still gets every record at full speed while the bridge queues up to its limit and counts the rest. With the broker starting late, everything queued is delivered. With the broker killed and restarted mid-stream, every message is PUBACKed (8 in-flight messages resent). These tests skip themselves when Mosquitto isn't installed, and CI fails if they skip. |
 | Authenticated UDP | The tag format checked against an independent HMAC computation, every single-bit flip and truncation rejected, devices limited to their own key, the time window at its boundaries, key-file parsing and permissions, and, through the real programs, replays, altered recordings, wrong keys and damage in transit ([details](#security-authenticated-udp)). |
+| Metrics | The Prometheus output checked against the text format's rules, per-device numbers adding up to the totals in a live run, gaps charged to the right device, a silent client dropped without blocking others, and nonstop scraping rendering at most once per interval ([details](#monitoring-prometheus-metrics)). |
 | Fuzzing | libFuzzer with ASan and UBSan on the three parsers that read untrusted network bytes and on UDP authentication, checking invariants as well as crashes. Any frame the decoder accepts must survive re-encoding unchanged. The stream decoder's byte accounting must be exact (delivered + skipped + buffered = fed). Every PUBLISH the MQTT reader parses must re-encode identically. **5 minutes per target: 174M, 11M and 4.4M inputs, no failures**, after one real finding: the MQTT reader accepted packets that MQTT 3.1.1 forbids (reserved types, invalid fixed-header flags), and it now rejects them. `fuzz_udp_auth`: 51M inputs in 5 minutes, no failures. CI fuzzes each target for 60 s on every PR. |
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on every pull request and on `main`: gcc and clang with `-Werror`, ASan+UBSan and TSan (3 runs each to catch flaky races), valgrind memcheck, the aarch64 cross-build with tests under QEMU, the full suite with and without TSan **natively on ARM64 Linux** (GitHub's `ubuntu-24.04-arm` runners), and the interop test. It also runs the benchmark and posts the results to the job summary. Branch protection requires all of these, except the benchmark, to pass before anything merges into `main`.
@@ -391,8 +417,9 @@ The gateway's JSON summary also reports `cpu_s`, `cpu_pct_of_core` and `cpu_ns_p
 ```
 include/etg/   ring_buffer.hpp  crc32.hpp  protocol.hpp  sensor.hpp  transport.hpp  gateway.hpp  collector.hpp
                retransmit_window.hpp  chaos_proxy.hpp  mqtt.hpp  mqtt_bridge.hpp  tls.hpp  udp_auth.hpp
+               metrics.hpp
 src/           protocol.cpp  transport.cpp  gateway.cpp  collector.cpp  chaos_proxy.cpp
-               mqtt.cpp  mqtt_bridge.cpp  tls.cpp  udp_auth.cpp  *_main.cpp
+               mqtt.cpp  mqtt_bridge.cpp  tls.cpp  udp_auth.cpp  metrics.cpp  *_main.cpp
 collector/     collector.py               reference collector in Python
 tests/         GoogleTest suites (unit, end-to-end, no-allocation)
 bench/         bench_ring.cpp, run_bench.py, run_window.py, run_cpu.py, results-*.json
