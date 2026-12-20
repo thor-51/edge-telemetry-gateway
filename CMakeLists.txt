@@ -14,7 +14,7 @@ option(ETG_BUILD_TESTS "Build unit and integration tests" ON)
 option(ETG_BUILD_BENCH "Build benchmarks" ON)
 option(ETG_WERROR "Treat warnings as errors" OFF)
 option(ETG_FUZZ "Build libFuzzer targets (requires Clang)" OFF)
-option(ETG_TLS "Mutual TLS 1.3 for the TCP link (requires OpenSSL 3)" ON)
+option(ETG_TLS "OpenSSL 3: mutual TLS for TCP and authenticated UDP frames" ON)
 set(ETG_SANITIZER "" CACHE STRING "Sanitizer: address, thread, undefined, or empty")
 
 # ---- warnings and sanitizers ------------------------------------------------
@@ -75,7 +75,8 @@ add_library(etg STATIC
   src/chaos_proxy.cpp
   src/mqtt.cpp
   src/mqtt_bridge.cpp
-  src/tls.cpp)
+  src/tls.cpp
+  src/udp_auth.cpp)
 target_include_directories(etg PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(etg PUBLIC Threads::Threads PRIVATE etg_options)
 if(ETG_TLS)
