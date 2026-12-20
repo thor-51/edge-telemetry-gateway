@@ -25,8 +25,9 @@ void usage() {
     std::fprintf(stderr,
                  "usage: etg-chaos-proxy [options]\n"
                  "  --proto tcp|udp         transport (default tcp)\n"
+                 "  --listen-host ADDR      IPv4 address to listen on (default 127.0.0.1)\n"
                  "  --listen-port P         port the gateway connects to (default 9100)\n"
-                 "  --upstream-host H       collector IPv4 address (default 127.0.0.1)\n"
+                 "  --upstream-host H       collector address or host name (default 127.0.0.1)\n"
                  "  --upstream-port P       collector port (default 9000)\n"
                  "  --delay-ms MS           delay added in each direction (default 0)\n"
                  "  --reset-every-ms MS     TCP: abort each connection after ~MS (+/-50%%), 0 = never\n"
@@ -58,6 +59,7 @@ int main(int argc, char** argv) {
         if (a == "--proto") {
             if (!etg::parse_proto(val(), cfg.proto)) { usage(); return 2; }
         }
+        else if (a == "--listen-host") cfg.listen_host = val();
         else if (a == "--listen-port") cfg.listen_port = static_cast<std::uint16_t>(std::atoi(val()));
         else if (a == "--upstream-host") cfg.upstream_host = val();
         else if (a == "--upstream-port") cfg.upstream_port = static_cast<std::uint16_t>(std::atoi(val()));
