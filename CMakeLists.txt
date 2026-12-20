@@ -137,7 +137,7 @@ if(ETG_BUILD_TESTS)
     tests/test_mqtt_client.cpp
     tests/test_mqtt_bridge.cpp)
   if(ETG_TLS)
-    target_sources(etg_tests PRIVATE tests/test_tls.cpp)
+    target_sources(etg_tests PRIVATE tests/test_tls.cpp tests/test_udp_auth.cpp)
   endif()
   target_link_libraries(etg_tests PRIVATE etg etg_options GTest::gtest_main)
   gtest_discover_tests(etg_tests DISCOVERY_MODE PRE_TEST PROPERTIES TIMEOUT 60)

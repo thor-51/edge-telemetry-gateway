@@ -36,7 +36,7 @@ jobs:
         run: ctest --test-dir build --output-on-failure -j2
       - name: Interop test (C++ gateway -> Python collector)
         run: scripts/interop_test.sh build
-      - name: TLS smoke test (certificate script + command-line flags)
+      - name: Security smoke test (TLS and UDP authentication through the real programs)
         run: scripts/tls_smoke_test.sh build
       - name: Broker tests really ran (not skipped)
         # The MQTT tests skip themselves when Mosquitto is missing; in CI a
