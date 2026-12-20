@@ -1,0 +1,136 @@
+# The whole system on one machine:
+#
+#   docker compose up --build
+#
+# then open Grafana at http://localhost:3000 (no login needed to view).
+#
+#   certs          creates a fleet CA, the collector's certificate, devices 1-3,
+#                  and a second, untrusted CA with a "device 9" for the rogue
+#   collector      mutual TLS on :9000, metrics on :9200, forwards to MQTT
+#   gateway-1, -2  devices 1 and 2, straight to the collector
+#   chaos          a flaky network: 20 ms each way, connections cut every ~3 s
+#   gateway-3      device 3, through the flaky network: reconnects, loses nothing
+#   intruder       tries to send without TLS: refused every time
+#   rogue          has a certificate, but from a CA the collector doesn't trust
+#   mosquitto      MQTT broker the collector forwards readings to
+#   prometheus     scrapes the collector every 2 s
+#   grafana        the dashboard
+#
+# Ports are published on 127.0.0.1 only.
+
+name: etg-demo
+
+x-etg: &etg
+  build: .
+  image: etg:local
+  restart: unless-stopped
+  volumes:
+    - certs:/certs:ro
+
+services:
+  certs:
+    build: .
+    image: etg:local
+    user: "0"  # writes the volume, then hands it to the etg user
+    volumes:
+      - certs:/certs
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        if [ ! -f /certs/ca.crt ]; then
+          COLLECTOR_SANS=DNS:collector make_certs.sh /certs 1 2 3
+          make_certs.sh /certs/rogue 9
+        fi
+        chown -R 10001:10001 /certs
+
+  collector:
+    <<: *etg
+    command:
+      - etg-collector
+      - --bind=0.0.0.0
+      - --port=9000
+      - --tls-ca=/certs/ca.crt
+      - --tls-cert=/certs/collector.crt
+      - --tls-key=/certs/collector.key
+      - --metrics-bind=0.0.0.0
+      - --metrics-port=9200
+      - --mqtt-host=mosquitto
+    ports:
+      - "127.0.0.1:9200:9200"
+    depends_on:
+      certs: { condition: service_completed_successfully }
+      mosquitto: { condition: service_started }
+
+  gateway-1:
+    <<: *etg
+    command: [etg-gateway, --host=collector, --port=9000, --device-id=1, --rate=1000,
+              --tls-ca=/certs/ca.crt, --tls-cert=/certs/device-1.crt, --tls-key=/certs/device-1.key]
+    depends_on:
+      certs: { condition: service_completed_successfully }
+
+  gateway-2:
+    <<: *etg
+    command: [etg-gateway, --host=collector, --port=9000, --device-id=2, --rate=4000,
+              --tls-ca=/certs/ca.crt, --tls-cert=/certs/device-2.crt, --tls-key=/certs/device-2.key]
+    depends_on:
+      certs: { condition: service_completed_successfully }
+
+  chaos:
+    <<: *etg
+    command: [etg-chaos-proxy, --listen-host=0.0.0.0, --listen-port=9100,
+              --upstream-host=collector, --upstream-port=9000, --delay-ms=20, --reset-every-ms=3000]
+    depends_on: [collector]
+
+  gateway-3:
+    <<: *etg
+    # Dials the proxy, but checks the certificate against the collector's name.
+    command: [etg-gateway, --host=chaos, --port=9100, --tls-server-name=collector, --device-id=3, --rate=2000,
+              --tls-ca=/certs/ca.crt, --tls-cert=/certs/device-3.crt, --tls-key=/certs/device-3.key]
+    depends_on:
+      certs: { condition: service_completed_successfully }
+
+  intruder:
+    <<: *etg
+    command: [etg-gateway, --insecure, --host=collector, --port=9000, --device-id=1, --rate=100]
+
+  rogue:
+    <<: *etg
+    command: [etg-gateway, --host=collector, --port=9000, --device-id=9, --rate=100,
+              --tls-ca=/certs/ca.crt, --tls-cert=/certs/rogue/device-9.crt, --tls-key=/certs/rogue/device-9.key]
+    depends_on:
+      certs: { condition: service_completed_successfully }
+
+  mosquitto:
+    image: eclipse-mosquitto:2.0.20
+    restart: unless-stopped
+    volumes:
+      - ./demo/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    restart: unless-stopped
+    volumes:
+      - ./demo/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:9090:9090"
+    depends_on: [collector]
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    restart: unless-stopped
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/etg.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - ./demo/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./demo/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on: [prometheus]
+
+volumes:
+  certs:
