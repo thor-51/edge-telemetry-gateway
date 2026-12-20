@@ -157,6 +157,7 @@ int main(int argc, char** argv) {
         else if (a == "--insecure") insecure = true;
         else if (a == "--udp-key") udp_key_file = val();
         else if (a == "-h" || a == "--help") { usage(); return 0; }
+        else if (a == "--version") { std::printf("etg-gateway %s\n", ETG_VERSION); return 0; }
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); usage(); return 2; }
     }
 

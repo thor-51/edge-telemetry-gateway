@@ -69,6 +69,7 @@ int main(int argc, char** argv) {
         else if (a == "--seed") cfg.seed = std::strtoull(val(), nullptr, 10);
         else if (a == "--duration") duration_s = std::atof(val());
         else if (a == "-h" || a == "--help") { usage(); return 0; }
+        else if (a == "--version") { std::printf("etg-chaos-proxy %s\n", ETG_VERSION); return 0; }
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); usage(); return 2; }
     }
 

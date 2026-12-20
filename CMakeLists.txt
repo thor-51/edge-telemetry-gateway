@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(edge_telemetry_gateway VERSION 0.1.0 LANGUAGES CXX)
+project(edge_telemetry_gateway VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -81,6 +81,8 @@ add_library(etg STATIC
   src/loadgen.cpp
   src/event_loop.cpp)
 target_include_directories(etg PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# One version for everything, from project() above: --version prints it.
+target_compile_definitions(etg PUBLIC ETG_VERSION="${PROJECT_VERSION}")
 target_link_libraries(etg PUBLIC Threads::Threads PRIVATE etg_options)
 if(ETG_TLS)
   target_compile_definitions(etg PUBLIC ETG_HAVE_TLS=1)
