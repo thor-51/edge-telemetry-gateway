@@ -16,6 +16,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "etg/event_loop.hpp"
 #include "etg/protocol.hpp"
 #include "etg/transport.hpp"
 #include "etg/udp_auth.hpp"
@@ -47,6 +48,10 @@ struct CollectorConfig {
     std::map<std::uint16_t, udp_auth::Key> udp_keys;
     std::uint64_t udp_max_age_ms = 30000;   // older frames are rejected as replays
     std::uint64_t udp_max_skew_ms = 5000;   // allowed clock difference to devices
+    // TCP: how the collector waits for its connections. The default (epoll
+    // on Linux, kqueue on macOS) costs per ready socket; Poll costs per open
+    // socket and is kept for comparison and portability.
+    Poller::Backend event_loop = Poller::best();
 };
 
 struct LatencySummary {
@@ -186,6 +191,7 @@ private:
     CollectorConfig cfg_;
     MqttBridge* bridge_ = nullptr;
     Socket sock_;
+    std::unique_ptr<Poller> poller_;  // TCP: created by open()
     std::uint16_t bound_port_ = 0;
 
     mutable std::mutex mu_;

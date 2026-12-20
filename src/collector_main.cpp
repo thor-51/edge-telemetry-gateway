@@ -36,6 +36,9 @@ void usage() {
                  "  --port P          port, 0 = ephemeral (default 9000)\n"
                  "  --expect N        exit after N records (default 0 = run until signal)\n"
                  "  --duration S      exit after S seconds (default 0 = no limit)\n"
+                 "  --event-loop E    auto|epoll|kqueue|poll: how TCP connections are watched\n"
+                 "                    (default auto: epoll on Linux, kqueue on macOS; poll\n"
+                 "                    costs per open connection and is kept for comparison)\n"
                  "Mutual TLS 1.3 (TCP only; all three files or none):\n"
                  "  --tls-ca FILE     CA that gateway certificates must chain to\n"
                  "  --tls-cert FILE   this collector's certificate\n"
@@ -95,6 +98,15 @@ int main(int argc, char** argv) {
         else if (a == "--tls-ca") tls_files.ca = val();
         else if (a == "--tls-cert") tls_files.cert = val();
         else if (a == "--tls-key") tls_files.key = val();
+        else if (a == "--event-loop") {
+            const std::string v = val();
+            if (!etg::Poller::parse(v, &cfg.event_loop)) {
+                std::fprintf(stderr, "etg-collector: --event-loop %s is not available here (have:", v.c_str());
+                for (const auto b : etg::Poller::available()) std::fprintf(stderr, " %s", etg::Poller::name(b));
+                std::fprintf(stderr, ")\n");
+                return 2;
+            }
+        }
         else if (a == "--tls-handshake-timeout-ms") {
             cfg.tls_handshake_timeout_ms = static_cast<std::uint32_t>(std::strtoul(val(), nullptr, 10));
         }
@@ -223,7 +235,7 @@ int main(int argc, char** argv) {
         s.last_record_us > s.first_record_us ? static_cast<double>(s.last_record_us - s.first_record_us) / 1e6 : 0.0;
     const double rate = span_s > 0 ? static_cast<double>(s.records) / span_s : 0.0;
     std::printf(
-        "{\"role\":\"collector\",\"proto\":\"%s\",\"connections\":%llu,\"bytes_received\":%llu,"
+        "{\"role\":\"collector\",\"proto\":\"%s\",\"event_loop\":\"%s\",\"connections\":%llu,\"bytes_received\":%llu,"
         "\"frames_ok\":%llu,\"records\":%llu,\"heartbeats\":%llu,\"crc_errors\":%llu,"
         "\"header_errors\":%llu,\"bytes_skipped\":%llu,\"duplicate_frames\":%llu,\"missing_frames\":%llu,\"acks_sent\":%llu,\"nacks_sent\":%llu,\"gaps_filled\":%llu,"
         "\"records_per_s\":%.1f,\"latency_us\":{\"count\":%llu,\"mean\":%.1f,\"p50\":%llu,\"p90\":%llu,"
@@ -231,7 +243,7 @@ int main(int argc, char** argv) {
         "\"tls\":%s,\"tls_handshakes\":%llu,\"tls_handshake_failures\":%llu,\"tls_handshake_timeouts\":%llu,"
         "\"identity_violations\":%llu,\"udp_auth\":%s,\"udp_auth_failures\":%llu,\"udp_unknown_device\":%llu,"
         "\"udp_stale\":%llu}\n",
-        etg::to_string(cfg.proto), static_cast<unsigned long long>(s.connections),
+        etg::to_string(cfg.proto), etg::Poller::name(cfg.event_loop), static_cast<unsigned long long>(s.connections),
         static_cast<unsigned long long>(s.bytes_received), static_cast<unsigned long long>(s.frames_ok),
         static_cast<unsigned long long>(s.records), static_cast<unsigned long long>(s.heartbeats),
         static_cast<unsigned long long>(s.crc_errors), static_cast<unsigned long long>(s.header_errors),

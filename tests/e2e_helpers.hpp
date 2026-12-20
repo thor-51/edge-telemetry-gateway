@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <functional>
 #include <stdexcept>
 #include <string>
@@ -67,6 +68,11 @@ public:
         c.bind = "127.0.0.1";
         c.port = port;
         c.max_ahead = max_ahead;
+        // ETG_TEST_EVENT_LOOP=poll (or epoll, kqueue) runs every collector
+        // test on that event loop instead of the default.
+        if (const char* e = std::getenv("ETG_TEST_EVENT_LOOP")) {
+            if (!etg::Poller::parse(e, &c.event_loop)) throw std::runtime_error(std::string("ETG_TEST_EVENT_LOOP: ") + e);
+        }
         return c;
     }
 

@@ -179,3 +179,56 @@ TEST(LoadGen, ConnectionBurstDeliversEverything) {
     EXPECT_EQ(col.stats().connections, kDevices);
     EXPECT_EQ(col.collector().devices().size(), kDevices);
 }
+
+// The collector's event loop, on every backend in the build.
+std::string backend_name(const ::testing::TestParamInfo<etg::Poller::Backend>& p) { return etg::Poller::name(p.param); }
+
+class CollectorEventLoop : public ::testing::TestWithParam<etg::Poller::Backend> {
+protected:
+    etg::CollectorConfig config() const {
+        auto c = RunningCollector::make_config(etg::Proto::Tcp, 0, etg::CollectorConfig{}.max_ahead);
+        c.event_loop = GetParam();
+        return c;
+    }
+};
+
+TEST_P(CollectorEventLoop, ManyDevicesDeliverEverything) {
+    if (!ensure_open_files(2 * 200 + 64)) GTEST_SKIP() << "open file limit too low";
+    RunningCollector col(config());
+    auto cfg = plain_config(col.port(), 200);
+    cfg.rate_hz = 100;
+    etg::LoadGen gen(cfg);
+    std::atomic<bool> stop{false};
+    std::string err;
+    ASSERT_TRUE(gen.run(stop, &err)) << err;
+    ASSERT_TRUE(col.wait_records(gen.stats().records_sent)) << col.stats().records << " of " << gen.stats().records_sent;
+    EXPECT_EQ(col.stats().missing_frames, 0u);
+    EXPECT_EQ(col.collector().devices().size(), 200u);
+}
+
+// Devices come and go: closed connections free their slots, and new ones
+// reuse them without picking up anything from the old occupant.
+TEST_P(CollectorEventLoop, ConnectionsComeAndGo) {
+    RunningCollector col(config());
+    std::uint64_t sent = 0;
+    for (int round = 0; round < 6; ++round) {
+        auto cfg = plain_config(col.port(), 25);
+        cfg.first_device_id = static_cast<std::uint16_t>(1 + 25 * round);
+        cfg.duration_s = 0.2;
+        etg::LoadGen gen(cfg);
+        std::atomic<bool> stop{false};
+        std::string err;
+        ASSERT_TRUE(gen.run(stop, &err)) << err;
+        sent += gen.stats().records_sent;
+        ASSERT_TRUE(col.wait_records(sent)) << "round " << round;
+    }
+    const auto s = col.stats();
+    EXPECT_EQ(s.records, sent);
+    EXPECT_EQ(s.connections, 150u);
+    EXPECT_EQ(s.missing_frames, 0u);
+    EXPECT_EQ(s.duplicate_frames, 0u);
+    EXPECT_EQ(col.collector().devices().size(), 150u);
+}
+
+INSTANTIATE_TEST_SUITE_P(AllBackends, CollectorEventLoop, ::testing::ValuesIn(etg::Poller::available()),
+                         backend_name);
