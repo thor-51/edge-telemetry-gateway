@@ -64,6 +64,12 @@ void* operator new[](std::size_t n) {
     if (void* p = std::malloc(n ? n : 1)) return p;
     throw std::bad_alloc();
 }
+// GCC (13) can inline these replacements into callers and then warn that
+// free() is paired with operator new. Here that pairing is the point: every
+// replaced new mallocs and every replaced delete frees.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+#endif
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete[](void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
@@ -219,6 +225,68 @@ TEST(NoAlloc, SteadyStateTlsPipeline) {
     std::printf("TLS steady state: %llu TLS records, %llu OpenSSL allocations (%.2f per record, max %llu bytes), "
                 "%llu operator new\n",
                 static_cast<unsigned long long>(records), static_cast<unsigned long long>(ssl_allocs), per_record,
+                static_cast<unsigned long long>(g_openssl_max_size.load()), static_cast<unsigned long long>(news));
+}
+
+// Authenticated UDP: the gateway signs every datagram and the collector
+// verifies it, each with a reused HMAC-SHA256 context. Our code allocates
+// nothing; OpenSSL 3.0's EVP_MAC re-initialisation allocates a little per
+// message (measured), which is pinned per frame and by size.
+TEST(NoAlloc, SteadyStateAuthenticatedUdpPipeline) {
+    ASSERT_TRUE(g_openssl_hooked) << "OpenSSL allocated before its allocator could be hooked";
+    etg::udp_auth::Key key{};
+    for (std::size_t i = 0; i < key.size(); ++i) key[i] = static_cast<std::uint8_t>(i);
+    etg::CollectorConfig ccfg;
+    ccfg.proto = etg::Proto::Udp;
+    ccfg.port = 0;
+    ccfg.udp_keys = {{3, key}};
+    etg::Collector collector(ccfg);
+    ASSERT_TRUE(collector.open());
+    std::atomic<bool> stop{false};
+    std::thread col_thread([&] { collector.run(stop); });
+
+    etg::GatewayConfig cfg;
+    cfg.proto = etg::Proto::Udp;
+    cfg.port = collector.port();
+    cfg.device_id = 3;
+    cfg.rate_hz = 50000;
+    cfg.heartbeat_ms = 0;
+    cfg.udp_auth = true;
+    cfg.udp_key = key;
+    auto gw = std::make_unique<etg::Gateway>(cfg);
+    gw->start();
+
+    const auto warm_deadline = std::chrono::steady_clock::now() + 5s;
+    while (collector.stats().records < 1000 && std::chrono::steady_clock::now() < warm_deadline) {
+        std::this_thread::sleep_for(10ms);
+    }
+    ASSERT_GE(collector.stats().records, 1000u);
+
+    const auto frames_before = gw->stats().frames_sent;
+    const auto news_before = g_allocations.load();
+    const auto ssl_before = g_openssl_allocations.load();
+    g_openssl_max_size = 0;
+    std::this_thread::sleep_for(500ms);
+    const auto news = g_allocations.load() - news_before;
+    const auto ssl_allocs = g_openssl_allocations.load() - ssl_before;
+    const auto frames = gw->stats().frames_sent - frames_before;
+    const auto c = collector.stats();
+
+    gw->stop();
+    stop = true;
+    col_thread.join();
+
+    EXPECT_GT(frames, 50u) << "pipeline was not actually running";
+    EXPECT_EQ(c.udp_auth_failures, 0u);
+    EXPECT_EQ(news, 0u) << "operator new during steady state (gateway or collector code)";
+    // Each frame is signed once and verified once. Measured on OpenSSL
+    // 3.0.13: 2 allocations per HMAC, so 4 per frame.
+    const double per_frame = static_cast<double>(ssl_allocs) / static_cast<double>(frames);
+    EXPECT_LE(per_frame, 8.0) << ssl_allocs << " OpenSSL allocations for " << frames << " frames";
+    EXPECT_LE(g_openssl_max_size.load(), 256u) << "OpenSSL allocated something large per frame";
+    std::printf("UDP auth steady state: %llu frames, %llu OpenSSL allocations (%.2f per frame, max %llu bytes), "
+                "%llu operator new\n",
+                static_cast<unsigned long long>(frames), static_cast<unsigned long long>(ssl_allocs), per_frame,
                 static_cast<unsigned long long>(g_openssl_max_size.load()), static_cast<unsigned long long>(news));
 }
 #endif
