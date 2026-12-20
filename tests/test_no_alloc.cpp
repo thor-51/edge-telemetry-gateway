@@ -3,15 +3,21 @@
 // and each test checks the counter does not move while the hot path runs.
 #include <gtest/gtest.h>
 
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <new>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "etg/collector.hpp"
+#include "etg/event_loop.hpp"
 #include "etg/gateway.hpp"
 #include "etg/protocol.hpp"
 #include "etg/ring_buffer.hpp"
@@ -114,6 +120,38 @@ TEST(NoAlloc, SensorEncodeDecodeAndStreamDecode) {
 // The whole pipeline: producer thread, ring, sender thread, UDP socket, and
 // a collector thread on the receiving end. After warm-up, nothing in the
 // process (gateway or collector) allocates.
+// The collector waits on its Poller once per loop round, so wait() must not
+// allocate on any backend. Half the sockets are also watched for writing, so
+// kqueue returns two kevents for them and has to merge them.
+TEST(NoAlloc, PollerWaitDoesNotAllocate) {
+    for (const auto backend : etg::Poller::available()) {
+        SCOPED_TRACE(etg::Poller::name(backend));
+        auto poller = etg::Poller::create(backend);
+        ASSERT_NE(poller, nullptr);
+        std::vector<int> fds;
+        for (int i = 0; i < 64; ++i) {
+            int sv[2];
+            ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+            ASSERT_EQ(::write(sv[0], "x", 1), 1);  // stays readable: level-triggered
+            ASSERT_TRUE(poller->add(sv[1], static_cast<std::uint64_t>(i), i % 2 == 0));
+            fds.push_back(sv[0]);
+            fds.push_back(sv[1]);
+        }
+        std::vector<etg::Poller::Event> events;
+        events.reserve(64);
+        ASSERT_EQ(poller->wait(events, 1000), 64);  // warm-up
+        const auto before = g_allocations.load();
+        std::size_t both = 0;
+        for (int round = 0; round < 1000; ++round) {
+            ASSERT_EQ(poller->wait(events, 1000), 64);
+            for (const auto& e : events) both += e.readable && e.writable ? 1 : 0;
+        }
+        EXPECT_EQ(g_allocations.load() - before, 0u) << "operator new in Poller::wait";
+        EXPECT_EQ(both, 1000u * 32);
+        for (const int fd : fds) ::close(fd);
+    }
+}
+
 TEST(NoAlloc, SteadyStateGatewayPipeline) {
     etg::CollectorConfig ccfg;
     ccfg.proto = etg::Proto::Udp;

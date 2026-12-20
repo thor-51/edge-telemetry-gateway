@@ -299,7 +299,7 @@ The tests check the output against the text format's rules (names, labels, HELP 
 
 ## Testing
 
-There are 157 GoogleTest cases in two binaries, plus a cross-language interop script and a security smoke test that runs the real programs with TLS and with UDP authentication.
+There are 158 GoogleTest cases in two binaries, plus a cross-language interop script and a security smoke test that runs the real programs with TLS and with UDP authentication.
 
 | area | what is checked |
 |---|---|

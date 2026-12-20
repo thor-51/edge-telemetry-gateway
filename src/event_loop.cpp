@@ -3,6 +3,7 @@
 #include <poll.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <unordered_map>
@@ -120,7 +121,8 @@ private:
 // kqueue has one filter per direction. Both are registered up front and the
 // write filter is enabled or disabled, so set_write never has to know
 // whether a filter exists. A socket ready both ways yields two kevents;
-// they are merged into one Event.
+// they are merged into one Event by sorting the kernel's array in place,
+// so wait() allocates nothing (NoAlloc.PollerWaitDoesNotAllocate).
 class KqueuePoller final : public Poller {
 public:
     explicit KqueuePoller(int kq) : kq_(kq) {}
@@ -151,16 +153,14 @@ public:
         timespec ts{timeout_ms / 1000, static_cast<long>(timeout_ms % 1000) * 1000000L};
         const int n = ::kevent(kq_, nullptr, 0, evs_, kMaxEvents, timeout_ms < 0 ? nullptr : &ts);
         if (n < 0) return errno == EINTR ? 0 : -1;
-        seen_.clear();
+        std::sort(evs_, evs_ + n, [](const struct kevent& a, const struct kevent& b) { return a.ident < b.ident; });
         for (int i = 0; i < n; ++i) {
-            const int fd = static_cast<int>(evs_[i].ident);
-            auto [it, fresh] = seen_.emplace(fd, out.size());
-            if (fresh) {
+            if (i == 0 || evs_[i].ident != evs_[i - 1].ident) {
                 Event e;
                 e.token = reinterpret_cast<std::uintptr_t>(evs_[i].udata);
                 out.push_back(e);
             }
-            Event& e = out[it->second];
+            Event& e = out.back();
             // EV_EOF and EV_ERROR show up as "readable": the read reports them.
             if (evs_[i].filter == EVFILT_READ || (evs_[i].flags & EV_ERROR)) e.readable = true;
             if (evs_[i].filter == EVFILT_WRITE) e.writable = true;
@@ -173,7 +173,6 @@ private:
     static void* udata(std::uint64_t token) { return reinterpret_cast<void*>(static_cast<std::uintptr_t>(token)); }
     int kq_;
     struct kevent evs_[kMaxEvents];
-    std::unordered_map<int, std::size_t> seen_;
 };
 #endif
 
