@@ -16,6 +16,7 @@
 #include <thread>
 
 #include "e2e_helpers.hpp"
+#include "etg/loadgen.hpp"
 #include "tls_helpers.hpp"
 
 using namespace etg_test;
@@ -466,4 +467,32 @@ TEST(TlsCollector, SilentConnectionsTimeOutWithoutBlockingOthers) {
     const auto c = col.stats();
     EXPECT_EQ(c.tls_handshake_timeouts, 3u);
     EXPECT_EQ(c.records, 20000u);
+}
+
+// The load generator's TLS mode: every simulated device authenticates with
+// its own certificate, and the collector attributes data by that identity.
+TEST(TlsCollector, LoadGeneratorDevicesEachAuthenticate) {
+    TestPki pki;
+    RunningCollector col(tls_collector_config(pki.collector()));
+    for (int id = 1; id <= 8; ++id) pki.device(id);  // device-<id>.crt/.key next to ca.crt
+
+    etg::LoadGenConfig cfg;
+    cfg.port = col.port();
+    cfg.devices = 8;
+    cfg.first_device_id = 1;
+    cfg.rate_hz = 200;
+    cfg.duration_s = 0.5;
+    cfg.tls_dir = pki.dir();
+    etg::LoadGen gen(cfg);
+    std::atomic<bool> stop{false};
+    std::string err;
+    ASSERT_TRUE(gen.run(stop, &err)) << err;
+    const etg::LoadGenStats s = gen.stats();
+    EXPECT_EQ(s.devices_connected, 8u);
+    ASSERT_TRUE(col.wait_records(s.records_sent));
+    const auto c = col.stats();
+    EXPECT_EQ(c.records, s.records_sent);
+    EXPECT_EQ(c.tls_handshakes, 8u);
+    EXPECT_EQ(c.identity_violations, 0u);
+    EXPECT_EQ(col.collector().devices().size(), 8u);
 }
