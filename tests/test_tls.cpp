@@ -322,6 +322,38 @@ TEST(TlsRejects, ClientWithoutCertificate) {
     EXPECT_NE(c.last_tls_error.find("peer did not return a certificate"), std::string::npos) << c.last_tls_error;
 }
 
+TEST(TlsRejects, ClientLimitedToTls12) {
+    // Downgrade: a client with a valid device certificate that only speaks
+    // TLS 1.2 must be refused. The contexts allow TLS 1.3 and nothing older.
+    TestPki pki;
+    RunningCollector col(tls_collector_config(pki.collector()));
+    const auto device = pki.device(3);
+
+    SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
+    SSL_CTX_set_max_proto_version(ctx, TLS1_2_VERSION);
+    SSL_CTX_load_verify_locations(ctx, pki.ca_file().c_str(), nullptr);
+    SSL_CTX_use_certificate_file(ctx, device.cert.c_str(), SSL_FILETYPE_PEM);
+    SSL_CTX_use_PrivateKey_file(ctx, device.key.c_str(), SSL_FILETYPE_PEM);
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(col.port());
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ASSERT_EQ(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr), 0);
+    SSL* ssl = SSL_new(ctx);
+    SSL_set_fd(ssl, fd);
+    EXPECT_NE(SSL_connect(ssl), 1) << "a TLS 1.2 handshake succeeded";
+    ERR_clear_error();
+
+    ASSERT_TRUE(wait_until([&] { return col.stats().tls_handshake_failures >= 1; }, 3000ms));
+    SSL_free(ssl);
+    ::close(fd);
+    SSL_CTX_free(ctx);
+    const auto c = col.stats();
+    EXPECT_EQ(c.tls_handshakes, 0u);
+    EXPECT_NE(c.last_tls_error.find("unsupported protocol"), std::string::npos) << c.last_tls_error;
+}
+
 TEST(TlsRejects, PlaintextGatewayToTlsCollector) {
     TestPki pki;
     RunningCollector col(tls_collector_config(pki.collector()));
