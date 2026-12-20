@@ -6,6 +6,18 @@
 
 namespace etg::proto {
 
+const char* to_string(SensorKind k) noexcept {
+    switch (k) {
+        case SensorKind::Temperature: return "temperature";
+        case SensorKind::Humidity: return "humidity";
+        case SensorKind::Pressure: return "pressure";
+        case SensorKind::AccelX: return "accel_x";
+        case SensorKind::AccelY: return "accel_y";
+        case SensorKind::AccelZ: return "accel_z";
+    }
+    return "unknown";
+}
+
 namespace {
 
 // Explicit little-endian helpers: no type punning, no alignment assumptions.

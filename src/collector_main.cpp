@@ -4,6 +4,7 @@
 //
 // Prints a one-line JSON summary on exit.
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <csignal>
 #include <cstdio>
@@ -11,7 +12,9 @@
 #include <string>
 #include <thread>
 
+#include "etg/clock.hpp"
 #include "etg/collector.hpp"
+#include "etg/metrics.hpp"
 #include "etg/mqtt_bridge.hpp"
 #include "etg/tls.hpp"
 #include "etg/udp_auth.hpp"
@@ -48,7 +51,11 @@ void usage() {
                  "  --mqtt-qos 0|1        delivery guarantee to the broker (default 1)\n"
                  "  --mqtt-topic-prefix S topics are S/<device_id>/telemetry (default etg)\n"
                  "  --mqtt-client-id S    MQTT client id (default etg-collector)\n"
-                 "  --mqtt-queue N        messages buffered while the broker is slow or down (default 10000)\n");
+                 "  --mqtt-queue N        messages buffered while the broker is slow or down (default 10000)\n"
+                 "Prometheus metrics (off unless --metrics-port is given):\n"
+                 "  --metrics-port P      serve GET /metrics on this TCP port\n"
+                 "  --metrics-bind ADDR   address to serve it on (default 127.0.0.1: it shows device\n"
+                 "                        ids and live sensor values, so keep it off public networks)\n");
 }
 
 }  // namespace
@@ -58,6 +65,8 @@ int main(int argc, char** argv) {
     unsigned long long expect = 0;
     double duration_s = 0;
     etg::MqttBridgeConfig mqtt;
+    int metrics_port = -1;  // -1: off
+    std::string metrics_bind = "127.0.0.1";
     std::string mqtt_host;
     etg::tls::Files tls_files;
     std::string udp_keys_file;
@@ -86,6 +95,8 @@ int main(int argc, char** argv) {
             cfg.tls_handshake_timeout_ms = static_cast<std::uint32_t>(std::strtoul(val(), nullptr, 10));
         }
         else if (a == "--udp-keys") udp_keys_file = val();
+        else if (a == "--metrics-port") metrics_port = std::atoi(val());
+        else if (a == "--metrics-bind") metrics_bind = val();
         else if (a == "--insecure") insecure = true;
         else if (a == "--udp-max-age-ms") cfg.udp_max_age_ms = std::strtoull(val(), nullptr, 10);
         else if (a == "--udp-max-skew-ms") cfg.udp_max_skew_ms = std::strtoull(val(), nullptr, 10);
@@ -170,7 +181,37 @@ int main(int argc, char** argv) {
                      mqtt_host.c_str(), mqtt.client.port, mqtt.topic_prefix.c_str(), mqtt.qos);
     }
 
+    std::unique_ptr<etg::metrics::HttpServer> metrics;
+    if (metrics_port >= 0) {
+        const auto started = std::chrono::steady_clock::now();
+        const etg::MqttBridge* b = bridge.get();
+        const bool tls = cfg.tls != nullptr, udp_auth = !cfg.udp_keys.empty();
+        const std::string proto = etg::to_string(cfg.proto);
+        metrics = std::make_unique<etg::metrics::HttpServer>(
+            metrics_bind, static_cast<std::uint16_t>(metrics_port), [&collector, b, tls, udp_auth, proto, started] {
+                etg::metrics::Snapshot snap;
+                snap.stats = collector.stats();
+                snap.devices = collector.devices();
+                snap.latency_buckets = collector.latency_buckets();
+                if (b != nullptr) snap.mqtt = b->stats();
+                snap.proto = proto;
+                snap.tls = tls;
+                snap.udp_auth = udp_auth;
+                snap.uptime_s =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+                snap.now_us = etg::now_us();
+                return etg::metrics::render(snap);
+            });
+        if (!metrics->start(&err)) {
+            std::fprintf(stderr, "etg-collector: metrics: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "etg-collector: metrics at http://%s:%u/metrics\n", metrics_bind.c_str(),
+                     metrics->port());
+    }
+
     collector.run(g_stop, expect, static_cast<std::uint64_t>(duration_s * 1000));
+    if (metrics) metrics->stop();
     if (bridge) bridge->stop(2000);  // flush what is queued, collect PUBACKs
 
     const etg::CollectorStats s = collector.stats();

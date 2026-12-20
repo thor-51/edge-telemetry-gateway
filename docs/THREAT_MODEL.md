@@ -82,6 +82,7 @@ The evidence column names real tests, like `TlsRejects.ExpiredDeviceCertificate`
 | I2 | Read telemetry on the wire (UDP) | A1 | None: UDP datagrams are authenticated but **not encrypted**. | ❌ | [Gap G3](#open-gaps) |
 | I3 | Read another user's private keys on a shared machine | A4 | Both programs refuse a key file that other users can read or write (UDP keys and TLS private keys), and the key scripts create them with mode 600. | ✅ | `UdpAuthKeys.RefusesBadFilesWithAReason`, `Tls.RefusesAPrivateKeyOthersCanRead` |
 | I4 | Learn a valid tag byte by byte from how long the check takes | A2 | Tags are compared with `CRYPTO_memcmp`, which takes the same time whatever matches. | ⚠️ | Code review (`src/udp_auth.cpp`); timing is not measured by a test. |
+| I5 | Read device ids and live readings from the metrics endpoint | A2 | It binds to `127.0.0.1` unless `--metrics-bind` says otherwise. It has no authentication of its own. | ⚠️ | Default bind in `src/collector_main.cpp`; [G10](#open-gaps) |
 
 ### Denial of service
 
@@ -94,6 +95,7 @@ The evidence column names real tests, like `TlsRejects.ExpiredDeviceCertificate`
 | D5 | Fill the collector's memory by inventing sessions | A2 with `--insecure`, A3 | Sequence state is kept per (device, session) and never evicted. With TLS or UDP keys, only real devices can create sessions, at most 65,536 each. With `--insecure`, anyone can. | ❌ | [Gap G6](#open-gaps) |
 | D6 | Exhaust the collector's CPU or file descriptors with handshakes, connections or datagrams | A2 | Nothing gets through, but the work is still done: there's no limit on connections and no per-source rate limit. Unknown UDP devices are rejected before any HMAC work. | ❌ | [Gap G5](#open-gaps) |
 | D7 | Drop or delay traffic | A1 | Can't be prevented. Over TCP, nothing is lost: the gateway buffers and resends after reconnecting. Over UDP, losses show up as counted sequence gaps. | ✅ (detected) | `TlsChaos.RepeatedResetsLoseNothing`, `Chaos.AcksDeliverEveryRecordExactlyOnceDespiteRepeatedResets`, `Chaos.UdpLossOnThePathShowsUpAsSequenceGaps` |
+| D8 | Tie up the metrics endpoint, or slow the collector by scraping it nonstop | A2 | The server has its own thread and drops a client that doesn't send its request within 2 s. Output is rendered at most once a second and cached, so nonstop scraping costs the collector one snapshot per second. | ✅ | `MetricsHttp.SilentClientIsDroppedAndOthersAreServed`, `MetricsHttp.ScrapingInATightLoopRendersAtMostOncePerInterval` |
 
 ### Elevation of privilege
 
@@ -112,6 +114,7 @@ The gateway accepts no commands from the network (only ACKs and NACKs, which can
 | G7 | **The Python collector and the MQTT bridge speak plaintext.** The Python collector only runs with `--insecure`. | Medium | MQTT over TLS with client certificates or credentials, and TLS in `collector/collector.py` (Python's `ssl` module). |
 | G8 | **Keys never change.** No rotation for UDP keys, and no tooling to renew certificates. | Low to medium | Key ids in the trailer so old and new keys overlap during a rotation, and a renewal script. |
 | G9 | **TLS tampering and replay are trusted to OpenSSL** (T1, R3, and through them T3). | Low | A test that flips a byte inside a TLS record through the chaos proxy and checks that the connection is dropped and the data resent. |
+| G10 | **The metrics endpoint has no authentication** (I5). Anyone who can reach it can read device ids and live readings. | Low on `127.0.0.1`, medium if exposed | TLS with client certificates on the metrics port, as for devices, or a reverse proxy with authentication in front of it. Until then, keep it on loopback or a private network. |
 
 ## Fixed while writing this
 

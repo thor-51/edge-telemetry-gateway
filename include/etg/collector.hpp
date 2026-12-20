@@ -51,6 +51,7 @@ struct CollectorConfig {
 
 struct LatencySummary {
     std::uint64_t count = 0;
+    std::uint64_t sum_us = 0;
     double mean_us = 0;
     std::uint64_t p50_us = 0, p90_us = 0, p99_us = 0, p999_us = 0, max_us = 0;
     std::uint64_t over_range = 0;  // samples above the histogram range
@@ -90,11 +91,42 @@ public:
     LatencyHistogram() : buckets_(kRangeUs, 0) {}
     void record(std::uint64_t us) noexcept;
     LatencySummary summary() const;
+    // Cumulative counts at each upper bound (us), for a Prometheus
+    // histogram. Samples beyond the range are only in the total (+Inf).
+    std::vector<std::uint64_t> cumulative(const std::vector<std::uint64_t>& upper_bounds_us) const;
 
 private:
     std::vector<std::uint64_t> buckets_;
     std::uint64_t count_ = 0, sum_ = 0, max_ = 0, over_ = 0;
 };
+
+// Per device, for monitoring. Created the first time a device's data is
+// accepted, so with authentication on only real devices appear.
+struct SensorLatest {
+    bool seen = false;
+    proto::SensorKind kind = proto::SensorKind::Temperature;
+    float value = 0.0f;
+};
+
+struct DeviceStats {
+    std::uint64_t frames = 0;
+    std::uint64_t records = 0;
+    std::uint64_t heartbeats = 0;
+    std::uint64_t duplicate_frames = 0;
+    std::uint64_t missing_frames = 0;
+    std::uint64_t last_seen_us = 0;     // steady clock, like the latency timestamps
+    std::vector<SensorLatest> sensors;  // latest value, indexed by sensor id
+};
+
+// Sensor ids above this aren't tracked for latest values, so one device
+// can't make the table grow without bound.
+inline constexpr std::size_t kMaxTrackedSensors = 256;
+
+// Upper bounds (us) of the latency histogram exported to Prometheus.
+inline const std::vector<std::uint64_t>& latency_bucket_bounds_us() {
+    static const std::vector<std::uint64_t> b = {50, 100, 250, 500, 1000, 2500, 5000, 10000, 25000, 50000, 100000};
+    return b;
+}
 
 class Collector {
 public:
@@ -113,6 +145,10 @@ public:
 
     // Thread-safe snapshot.
     CollectorStats stats() const;
+    // Snapshot of per-device numbers (copies; for metrics, not the hot path).
+    std::map<std::uint16_t, DeviceStats> devices() const;
+    // Cumulative latency counts at latency_bucket_bounds_us(), plus sum and count.
+    std::vector<std::uint64_t> latency_buckets() const;
 
     // Optional: forward every accepted data frame to this bridge (not owned;
     // set before run()).
@@ -156,6 +192,7 @@ private:
     CollectorStats stats_;
     LatencyHistogram latency_;
     std::unordered_map<std::uint32_t, SeqState> seq_;  // key = device_id << 16 | session_id
+    std::map<std::uint16_t, DeviceStats> devices_;
 };
 
 }  // namespace etg

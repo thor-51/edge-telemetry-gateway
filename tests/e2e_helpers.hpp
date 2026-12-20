@@ -70,6 +70,8 @@ public:
         return c;
     }
 
+    etg::Collector& collector() { return collector_; }
+
 private:
     etg::Collector collector_;
     std::atomic<bool> stop_{false};

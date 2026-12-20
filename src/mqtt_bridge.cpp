@@ -8,22 +8,6 @@
 
 namespace etg {
 
-namespace {
-
-const char* kind_name(proto::SensorKind k) {
-    switch (k) {
-        case proto::SensorKind::Temperature: return "temperature";
-        case proto::SensorKind::Humidity: return "humidity";
-        case proto::SensorKind::Pressure: return "pressure";
-        case proto::SensorKind::AccelX: return "accel_x";
-        case proto::SensorKind::AccelY: return "accel_y";
-        case proto::SensorKind::AccelZ: return "accel_z";
-    }
-    return "unknown";
-}
-
-}  // namespace
-
 std::string MqttBridge::to_json(const proto::DecodedFrame& f) {
     std::string out;
     out.reserve(64 + f.header.record_count * 80);
@@ -35,7 +19,7 @@ std::string MqttBridge::to_json(const proto::DecodedFrame& f) {
     for (std::size_t i = 0; i < f.header.record_count; ++i) {
         const proto::Reading& r = f.records[i];
         std::snprintf(buf, sizeof buf, "%s{\"sensor\":%u,\"kind\":\"%s\",\"ts_us\":%llu,\"value\":%.7g}",
-                      i == 0 ? "" : ",", static_cast<unsigned>(r.sensor_id), kind_name(r.kind),
+                      i == 0 ? "" : ",", static_cast<unsigned>(r.sensor_id), proto::to_string(r.kind),
                       static_cast<unsigned long long>(r.timestamp_us), static_cast<double>(r.value));
         out += buf;
     }

@@ -47,9 +47,21 @@ void LatencyHistogram::record(std::uint64_t us) noexcept {
     ++buckets_[us];
 }
 
+std::vector<std::uint64_t> LatencyHistogram::cumulative(const std::vector<std::uint64_t>& upper_bounds_us) const {
+    std::vector<std::uint64_t> out;
+    out.reserve(upper_bounds_us.size());
+    std::uint64_t seen = 0, us = 0;
+    for (const std::uint64_t bound : upper_bounds_us) {
+        for (; us <= bound && us < kRangeUs; ++us) seen += buckets_[us];
+        out.push_back(seen);
+    }
+    return out;
+}
+
 LatencySummary LatencyHistogram::summary() const {
     LatencySummary s;
     s.count = count_;
+    s.sum_us = sum_;
     s.max_us = max_;
     s.over_range = over_;
     if (count_ == 0) return s;
@@ -110,6 +122,25 @@ bool Collector::open(std::string* err) {
     return true;
 }
 
+std::map<std::uint16_t, DeviceStats> Collector::devices() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::map<std::uint16_t, DeviceStats> d = devices_;
+    // Gaps still open, counted the same way as in stats(), so the devices'
+    // missing_frames always add up to the total.
+    for (const auto& [key, st] : seq_) {
+        if (!proto::seq_before(st.max_seen, st.expected)) {
+            d[static_cast<std::uint16_t>(key >> 16)].missing_frames +=
+                (st.max_seen - st.expected + 1) - st.ahead.size();
+        }
+    }
+    return d;
+}
+
+std::vector<std::uint64_t> Collector::latency_buckets() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return latency_.cumulative(latency_bucket_bounds_us());
+}
+
 CollectorStats Collector::stats() const {
     std::lock_guard<std::mutex> lock(mu_);
     CollectorStats s = stats_;
@@ -159,6 +190,19 @@ std::uint32_t Collector::record_frame(const proto::DecodedFrame& f, std::uint64_
     using proto::seq_before;
     std::lock_guard<std::mutex> lock(mu_);
     const std::uint32_t key = (static_cast<std::uint32_t>(f.header.device_id) << 16) | f.header.session_id;
+    // Per-device numbers: whatever this frame adds to the totals is added to
+    // its device too, at every exit below.
+    DeviceStats& dev = devices_[f.header.device_id];
+    struct Attribute {
+        DeviceStats& dev;
+        CollectorStats& totals;
+        std::uint64_t missing0, dup0;
+        ~Attribute() {
+            dev.missing_frames += totals.missing_frames - missing0;
+            dev.duplicate_frames += totals.duplicate_frames - dup0;
+        }
+    } attribute{dev, stats_, stats_.missing_frames, stats_.duplicate_frames};
+    dev.last_seen_us = now;
     auto [it, inserted] = seq_.try_emplace(key);
     SeqState& st = it->second;
     const std::uint32_t seq = f.header.seq;
@@ -207,16 +251,27 @@ std::uint32_t Collector::record_frame(const proto::DecodedFrame& f, std::uint64_
 
     if (f.header.type == proto::FrameType::Heartbeat) {
         ++stats_.heartbeats;
+        ++dev.heartbeats;
         return key;
     }
     ++stats_.frames_ok;
+    ++dev.frames;
     accepted_data = true;
     stats_.records += f.header.record_count;
+    dev.records += f.header.record_count;
     if (stats_.first_record_us == 0) stats_.first_record_us = now;
     stats_.last_record_us = now;
     for (std::size_t i = 0; i < f.header.record_count; ++i) {
-        const std::uint64_t ts = f.records[i].timestamp_us;
-        latency_.record(now >= ts ? now - ts : 0);
+        const proto::Reading& r = f.records[i];
+        latency_.record(now >= r.timestamp_us ? now - r.timestamp_us : 0);
+        if (r.sensor_id < kMaxTrackedSensors) {
+            // Grows only when a new sensor id first appears.
+            if (r.sensor_id >= dev.sensors.size()) dev.sensors.resize(r.sensor_id + 1u);
+            SensorLatest& s = dev.sensors[r.sensor_id];
+            s.seen = true;
+            s.kind = r.kind;
+            s.value = r.value;
+        }
     }
     return key;
 }
