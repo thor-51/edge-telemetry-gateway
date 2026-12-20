@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <new>
@@ -16,9 +17,42 @@
 #include "etg/ring_buffer.hpp"
 #include "etg/sensor.hpp"
 
+#if ETG_HAVE_TLS
+#include <openssl/crypto.h>
+
+#include "e2e_helpers.hpp"
+#include "tls_helpers.hpp"
+#endif
+
 namespace {
-std::atomic<std::uint64_t> g_allocations{0};
+std::atomic<std::uint64_t> g_allocations{0};          // operator new: our code, the STL, gtest
+std::atomic<std::uint64_t> g_openssl_allocations{0};  // OpenSSL's malloc hook (TLS only)
+std::atomic<std::uint64_t> g_openssl_max_size{0};
 }
+
+#if ETG_HAVE_TLS
+// OpenSSL allocates with malloc through its own hooks, not operator new, so
+// count those separately. This must run before OpenSSL's first allocation,
+// hence a static initializer.
+namespace {
+void note_openssl_alloc(std::size_t n) {
+    g_openssl_allocations.fetch_add(1, std::memory_order_relaxed);
+    std::uint64_t prev = g_openssl_max_size.load(std::memory_order_relaxed);
+    while (n > prev && !g_openssl_max_size.compare_exchange_weak(prev, n)) {
+    }
+}
+void* counting_malloc(std::size_t n, const char*, int) {
+    note_openssl_alloc(n);
+    return std::malloc(n);
+}
+void* counting_realloc(void* p, std::size_t n, const char*, int) {
+    note_openssl_alloc(n);
+    return std::realloc(p, n);
+}
+void plain_free(void* p, const char*, int) { std::free(p); }
+const bool g_openssl_hooked = CRYPTO_set_mem_functions(counting_malloc, counting_realloc, plain_free) == 1;
+}  // namespace
+#endif
 
 void* operator new(std::size_t n) {
     g_allocations.fetch_add(1, std::memory_order_relaxed);
@@ -112,5 +146,81 @@ TEST(NoAlloc, SteadyStateGatewayPipeline) {
     EXPECT_GT(records_after - records_before, 5000u) << "pipeline was not actually running";
     EXPECT_EQ(after - before, 0u) << "heap allocations during steady state";
 }
+
+#if ETG_HAVE_TLS
+// The same over TCP with mutual TLS: encryption, ACKs coming back, and the
+// collector decrypting.
+//
+// Our code still allocates nothing. OpenSSL 3 does: for each TLS record it
+// allocates and frees small bookkeeping blocks (40 bytes, from the WPACKET
+// helpers in crypto/packet.c on OpenSSL 3.0). That is pinned down here, per
+// record and by size, so growth in either shows up.
+TEST(NoAlloc, SteadyStateTlsPipeline) {
+    ASSERT_TRUE(g_openssl_hooked) << "OpenSSL allocated before its allocator could be hooked";
+    etg_test::TestPki pki;
+    etg::CollectorConfig ccfg;
+    ccfg.proto = etg::Proto::Tcp;
+    ccfg.port = 0;
+    std::string err;
+    ccfg.tls = etg::tls::Context::create(etg::tls::Context::Role::Server, pki.collector(), &err);
+    ASSERT_TRUE(ccfg.tls) << err;
+    etg::Collector collector(ccfg);
+    ASSERT_TRUE(collector.open());
+    std::atomic<bool> stop{false};
+    std::thread col_thread([&] { collector.run(stop); });
+
+    etg::GatewayConfig cfg;
+    cfg.proto = etg::Proto::Tcp;
+    cfg.port = collector.port();
+    cfg.device_id = 3;
+    cfg.rate_hz = 50000;
+    cfg.heartbeat_ms = 0;
+    cfg.tls = etg::tls::Context::create(etg::tls::Context::Role::Client, pki.device(3), &err);
+    ASSERT_TRUE(cfg.tls) << err;
+    auto gw = std::make_unique<etg::Gateway>(cfg);
+    gw->start();
+
+    // Warm-up covers the handshake (which allocates: certificates, keys,
+    // record buffers) and the collector's first frames.
+    const auto warm_deadline = std::chrono::steady_clock::now() + 5s;
+    while (collector.stats().records < 5000 && std::chrono::steady_clock::now() < warm_deadline) {
+        std::this_thread::sleep_for(10ms);
+    }
+    ASSERT_GE(collector.stats().records, 5000u);
+
+    const auto c0 = collector.stats();
+    const auto g0 = gw->stats();
+    const auto news_before = g_allocations.load();
+    const auto ssl_before = g_openssl_allocations.load();
+    g_openssl_max_size = 0;
+    std::this_thread::sleep_for(500ms);
+    const auto news = g_allocations.load() - news_before;
+    const auto ssl_allocs = g_openssl_allocations.load() - ssl_before;
+    const auto c1 = collector.stats();
+    const auto g1 = gw->stats();
+
+    gw->stop();
+    stop = true;
+    col_thread.join();
+
+    // TLS records in the window: one per data frame (gateway -> collector)
+    // and one per ACK (collector -> gateway), each written once and read once.
+    const auto records = (g1.frames_sent - g0.frames_sent) + (c1.acks_sent - c0.acks_sent);
+    EXPECT_GT(c1.records - c0.records, 5000u) << "pipeline was not actually running";
+    EXPECT_EQ(g1.tls_handshakes, 1u);
+    EXPECT_EQ(news, 0u) << "operator new during steady state (gateway or collector code)";
+    const double per_record = static_cast<double>(ssl_allocs) / static_cast<double>(records);
+    // Measured: exactly 4.00 per record (2 per write, 2 per read) on
+    // OpenSSL 3.0.13. The bound leaves room for other 3.x versions; what
+    // matters is a small, fixed cost per record that never grows.
+    EXPECT_LE(per_record, 8.0) << ssl_allocs << " OpenSSL allocations for " << records << " TLS records";
+    EXPECT_LE(g_openssl_max_size.load(), 64u) << "OpenSSL allocated something large per record";
+    RecordProperty("openssl_allocs_per_record", std::to_string(per_record));
+    std::printf("TLS steady state: %llu TLS records, %llu OpenSSL allocations (%.2f per record, max %llu bytes), "
+                "%llu operator new\n",
+                static_cast<unsigned long long>(records), static_cast<unsigned long long>(ssl_allocs), per_record,
+                static_cast<unsigned long long>(g_openssl_max_size.load()), static_cast<unsigned long long>(news));
+}
+#endif
 
 }  // namespace
