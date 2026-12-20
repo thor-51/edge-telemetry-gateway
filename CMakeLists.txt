@@ -78,7 +78,8 @@ add_library(etg STATIC
   src/tls.cpp
   src/udp_auth.cpp
   src/metrics.cpp
-  src/loadgen.cpp)
+  src/loadgen.cpp
+  src/event_loop.cpp)
 target_include_directories(etg PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(etg PUBLIC Threads::Threads PRIVATE etg_options)
 if(ETG_TLS)
@@ -141,7 +142,8 @@ if(ETG_BUILD_TESTS)
     tests/test_mqtt_client.cpp
     tests/test_mqtt_bridge.cpp
     tests/test_metrics.cpp
-    tests/test_loadgen.cpp)
+    tests/test_loadgen.cpp
+    tests/test_event_loop.cpp)
   if(ETG_TLS)
     target_sources(etg_tests PRIVATE tests/test_tls.cpp tests/test_udp_auth.cpp)
   endif()
