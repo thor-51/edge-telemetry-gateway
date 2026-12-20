@@ -76,7 +76,8 @@ add_library(etg STATIC
   src/mqtt.cpp
   src/mqtt_bridge.cpp
   src/tls.cpp
-  src/udp_auth.cpp)
+  src/udp_auth.cpp
+  src/metrics.cpp)
 target_include_directories(etg PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(etg PUBLIC Threads::Threads PRIVATE etg_options)
 if(ETG_TLS)

@@ -65,6 +65,9 @@ enum class SensorKind : std::uint8_t {
     AccelZ = 6,
 };
 
+// Lower-case name ("temperature", "accel_x"), as used in MQTT and metrics.
+const char* to_string(SensorKind k) noexcept;
+
 struct Reading {
     std::uint64_t timestamp_us = 0;
     float value = 0.0f;
