@@ -9,6 +9,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <deque>
 #include <memory>
@@ -95,6 +96,22 @@ bool Collector::open(std::string* err) {
         return false;
     };
 
+    if (cfg_.max_sessions == 0) {
+        if (err) *err = "max_sessions must be at least 1";
+        return false;
+    }
+    // An evicted session's old datagrams must already be outside the replay
+    // window, or forgetting it could let a recording back in.
+    if (cfg_.proto == Proto::Udp && !cfg_.udp_keys.empty() && cfg_.session_idle_timeout_ms != 0 &&
+        cfg_.session_idle_timeout_ms <= cfg_.udp_max_age_ms + cfg_.udp_max_skew_ms) {
+        if (err) {
+            *err = "session idle timeout (" + std::to_string(cfg_.session_idle_timeout_ms) +
+                   " ms) must exceed the UDP replay window (max age + max skew = " +
+                   std::to_string(cfg_.udp_max_age_ms + cfg_.udp_max_skew_ms) + " ms)";
+        }
+        return false;
+    }
+
     sock_.reset(::socket(AF_INET, cfg_.proto == Proto::Tcp ? SOCK_STREAM : SOCK_DGRAM, 0));
     if (!sock_.valid()) return fail("socket");
 
@@ -166,6 +183,7 @@ CollectorStats Collector::stats() const {
     std::lock_guard<std::mutex> lock(mu_);
     CollectorStats s = stats_;
     s.latency = latency_.summary();
+    s.sessions_active = seq_.size();
     // Gaps still open (TCP): seqs between the cumulative ACK and the highest
     // frame seen that have not arrived (yet).
     for (const auto& [key, st] : seq_) {
@@ -184,6 +202,55 @@ bool Collector::done(const std::atomic<bool>& stop, std::uint64_t expect, std::u
         if (stats_.records >= expect) return true;
     }
     return false;
+}
+
+void Collector::evict_idle(std::uint64_t now) {
+    if (cfg_.session_idle_timeout_ms == 0 || now < next_sweep_us_) return;
+    const std::uint64_t timeout_us = cfg_.session_idle_timeout_ms * 1000;
+    // A quarter of the timeout, at most a second: a session is freed at most
+    // a quarter late, and a sweep (one pass over the sessions) is rare.
+    next_sweep_us_ = now + std::min<std::uint64_t>(timeout_us / 4, 1'000'000);
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto it = seq_.begin(); it != seq_.end();) {
+        SeqState& st = it->second;
+        if (now - st.last_us <= timeout_us) {
+            ++it;
+            continue;
+        }
+        // Gaps still open are final now: count them as stats() would have,
+        // so totals and per-device numbers stay the same across eviction.
+        const std::uint32_t key = it->first;
+        if (!proto::seq_before(st.max_seen, st.expected)) {
+            const std::uint64_t open = (st.max_seen - st.expected + 1) - st.ahead.size();
+            stats_.missing_frames += open;
+            devices_[static_cast<std::uint16_t>(key >> 16)].missing_frames += open;
+            st.expected = st.max_seen + 1;
+        }
+        Retired& r = retired_[key];
+        r.expected = st.expected;
+        r.stamp = ++retired_stamp_;
+        retired_order_.emplace_back(key, r.stamp);
+        it = seq_.erase(it);
+        ++stats_.sessions_evicted;
+    }
+    // Bound the memory of evicted sessions too: forget the oldest. An entry
+    // whose session came back (or was evicted again since) is skipped.
+    while (retired_.size() > cfg_.max_retired_sessions && !retired_order_.empty()) {
+        const auto [key, stamp] = retired_order_.front();
+        retired_order_.pop_front();
+        const auto r = retired_.find(key);
+        if (r != retired_.end() && r->second.stamp == stamp) {
+            retired_.erase(r);
+            ++stats_.sessions_forgotten;
+        }
+    }
+    // Stale order entries (resumed sessions) must not pile up either.
+    while (!retired_order_.empty() && retired_order_.size() > 2 * retired_.size() + 64) {
+        const auto [key, stamp] = retired_order_.front();
+        const auto r = retired_.find(key);
+        if (r != retired_.end() && r->second.stamp == stamp) break;
+        retired_order_.pop_front();
+    }
 }
 
 void Collector::run(const std::atomic<bool>& stop, std::uint64_t expect_records,
@@ -224,9 +291,28 @@ std::uint32_t Collector::record_frame(const proto::DecodedFrame& f, std::uint64_
         }
     } attribute{dev, stats_, stats_.missing_frames, stats_.duplicate_frames};
     dev.last_seen_us = now;
-    auto [it, inserted] = seq_.try_emplace(key);
+    auto found = seq_.find(key);
+    if (found == seq_.end() && seq_.size() >= cfg_.max_sessions) {
+        ++stats_.sessions_refused;  // no state for it, and no room for more
+        return key;
+    }
+    auto [it, inserted] = found != seq_.end() ? std::make_pair(found, false) : seq_.try_emplace(key);
     SeqState& st = it->second;
+    st.last_us = now;
     const std::uint32_t seq = f.header.seq;
+
+    if (inserted) {
+        const auto r = retired_.find(key);
+        if (r != retired_.end()) {
+            // Evicted earlier and back again: continue where it stopped, as
+            // if it had never been evicted (nothing open, nothing missing).
+            st.expected = r->second.expected;
+            st.max_seen = st.expected - 1;
+            retired_.erase(r);
+            ++stats_.sessions_resumed;
+            inserted = false;
+        }
+    }
 
     if (inserted) {
         // Sessions start at seq 0. Frames before the first one we see went
@@ -236,6 +322,7 @@ std::uint32_t Collector::record_frame(const proto::DecodedFrame& f, std::uint64_
         st.expected = seq + 1;
         st.max_seen = seq;
     } else if (seq_before(seq, st.expected) || st.ahead.count(seq) != 0) {
+        // (A resumed session lands here for frames it sent before eviction.)
         // Already have it: a resend after reconnect or NACK, or UDP reorder.
         ++stats_.duplicate_frames;
         return key;
@@ -576,6 +663,7 @@ void Collector::run_tcp(const std::atomic<bool>& stop, std::uint64_t expect, std
     };
 
     while (!done(stop, expect, deadline_us)) {
+        evict_idle(now_us());
         if (poller.wait(events, pending.empty() ? 50 : 0) < 0) continue;
 
         bool listener_ready = false;
@@ -678,6 +766,7 @@ void Collector::run_udp(const std::atomic<bool>& stop, std::uint64_t expect, std
     }
 
     while (!done(stop, expect, deadline_us)) {
+        evict_idle(now_us());
         pollfd pfd{sock_.get(), POLLIN, 0};
         if (::poll(&pfd, 1, 50) <= 0) continue;
 

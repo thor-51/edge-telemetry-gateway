@@ -112,6 +112,14 @@ std::string render(const Snapshot& s) {
             c.udp_unknown_device);
     counter(out, "etg_collector_udp_stale_total", "UDP datagrams outside the time window (replays, clock skew).",
             c.udp_stale);
+    family(out, "etg_collector_sessions", "gauge", "Device sessions with sequence state.");
+    sample(out, "etg_collector_sessions", "", c.sessions_active);
+    counter(out, "etg_collector_sessions_evicted_total", "Sessions freed after the idle timeout.",
+            c.sessions_evicted);
+    counter(out, "etg_collector_sessions_resumed_total", "Evicted sessions that came back and continued.",
+            c.sessions_resumed);
+    counter(out, "etg_collector_sessions_refused_total", "Frames dropped because max_sessions was reached.",
+            c.sessions_refused);
 
     // Latency from the reading's timestamp to its arrival, as a histogram so
     // percentiles can be taken over any recent window.

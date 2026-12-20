@@ -36,6 +36,10 @@ void usage() {
                  "  --port P          port, 0 = ephemeral (default 9000)\n"
                  "  --expect N        exit after N records (default 0 = run until signal)\n"
                  "  --duration S      exit after S seconds (default 0 = no limit)\n"
+                 "  --session-idle-timeout-s S  free a session's state after S s without frames\n"
+                 "                    or heartbeats (default 600; 0 = never)\n"
+                 "  --max-sessions N  most sessions tracked at once; frames for more are dropped\n"
+                 "                    and counted (default 262144)\n"
                  "  --event-loop E    auto|epoll|kqueue|poll: how TCP connections are watched\n"
                  "                    (default auto: epoll on Linux, kqueue on macOS; poll\n"
                  "                    costs per open connection and is kept for comparison)\n"
@@ -116,6 +120,8 @@ int main(int argc, char** argv) {
         else if (a == "--insecure") insecure = true;
         else if (a == "--udp-max-age-ms") cfg.udp_max_age_ms = std::strtoull(val(), nullptr, 10);
         else if (a == "--udp-max-skew-ms") cfg.udp_max_skew_ms = std::strtoull(val(), nullptr, 10);
+        else if (a == "--session-idle-timeout-s") cfg.session_idle_timeout_ms = 1000 * std::strtoull(val(), nullptr, 10);
+        else if (a == "--max-sessions") cfg.max_sessions = std::strtoull(val(), nullptr, 10);
         else if (a == "--mqtt-host") mqtt_host = val();
         else if (a == "--mqtt-port") mqtt.client.port = static_cast<std::uint16_t>(std::atoi(val()));
         else if (a == "--mqtt-qos") mqtt.qos = static_cast<std::uint8_t>(std::atoi(val()) ? 1 : 0);
@@ -242,7 +248,8 @@ int main(int argc, char** argv) {
         "\"p99\":%llu,\"p999\":%llu,\"max\":%llu,\"over_range\":%llu},"
         "\"tls\":%s,\"tls_handshakes\":%llu,\"tls_handshake_failures\":%llu,\"tls_handshake_timeouts\":%llu,"
         "\"identity_violations\":%llu,\"udp_auth\":%s,\"udp_auth_failures\":%llu,\"udp_unknown_device\":%llu,"
-        "\"udp_stale\":%llu}\n",
+        "\"udp_stale\":%llu,\"sessions_active\":%llu,\"sessions_evicted\":%llu,\"sessions_resumed\":%llu,"
+        "\"sessions_forgotten\":%llu,\"sessions_refused\":%llu}\n",
         etg::to_string(cfg.proto), etg::Poller::name(cfg.event_loop), static_cast<unsigned long long>(s.connections),
         static_cast<unsigned long long>(s.bytes_received), static_cast<unsigned long long>(s.frames_ok),
         static_cast<unsigned long long>(s.records), static_cast<unsigned long long>(s.heartbeats),
@@ -259,7 +266,10 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(s.tls_handshake_timeouts),
         static_cast<unsigned long long>(s.identity_violations), cfg.udp_keys.empty() ? "false" : "true",
         static_cast<unsigned long long>(s.udp_auth_failures), static_cast<unsigned long long>(s.udp_unknown_device),
-        static_cast<unsigned long long>(s.udp_stale));
+        static_cast<unsigned long long>(s.udp_stale),
+        static_cast<unsigned long long>(s.sessions_active), static_cast<unsigned long long>(s.sessions_evicted),
+        static_cast<unsigned long long>(s.sessions_resumed), static_cast<unsigned long long>(s.sessions_forgotten),
+        static_cast<unsigned long long>(s.sessions_refused));
     if (!s.last_tls_error.empty()) std::fprintf(stderr, "etg-collector: last TLS rejection: %s\n", s.last_tls_error.c_str());
     if (bridge) {
         const etg::MqttBridgeStats m = bridge->stats();
