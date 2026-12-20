@@ -15,12 +15,12 @@ field() { python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[sys.ar
 
 run_case() {
   local name=$1 proto=$2 port=$3 count=$4; shift 4
-  python3 "$PY" --proto "$proto" --port "$port" --duration 20 --expect "$count" >"$TMP/col.json" 2>/dev/null &
+  python3 "$PY" --insecure --proto "$proto" --port "$port" --duration 20 --expect "$count" >"$TMP/col.json" 2>/dev/null &
   local col_pid=$!
   sleep 0.5
   # --duration is a safety net: a hang shows up as a short count, not a CI
   # job that sits until its timeout.
-  "$GW" --proto "$proto" --port "$port" --count "$count" --rate 20000 --overflow block \
+  "$GW" --insecure --proto "$proto" --port "$port" --count "$count" --rate 20000 --overflow block \
         --heartbeat-ms 0 --duration 60 "$@" >"$TMP/gw.json" 2>/dev/null
   # If faults dropped records, the collector will not reach --expect; stop it.
   sleep 0.5

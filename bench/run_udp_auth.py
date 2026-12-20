@@ -28,8 +28,8 @@ RATES = [("10k/s", 10_000), ("100k/s", 100_000), ("1M/s", 1_000_000), ("unthrott
 
 
 def run(build: Path, port: int, keys: Path | None, rate: int, duration: float) -> dict:
-    col_auth = ["--udp-keys", str(keys / "udp-keys")] if keys else []
-    gw_auth = ["--udp-key", str(keys / "device-1.udpkey")] if keys else []
+    col_auth = ["--udp-keys", str(keys / "udp-keys")] if keys else ["--insecure"]
+    gw_auth = ["--udp-key", str(keys / "device-1.udpkey")] if keys else ["--insecure"]
     col = subprocess.Popen([str(build / "etg-collector"), "--proto", "udp", "--port", str(port),
                             "--duration", str(duration + 3)] + col_auth,
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)

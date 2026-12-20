@@ -6,7 +6,10 @@ from the spec in include/etg/protocol.hpp. CI runs the C++ gateway against
 it, which checks that the protocol is what the header says it is, not just
 whatever the C++ encoder and decoder happen to agree on.
 
-    python3 collector/collector.py --proto tcp --port 9000 --expect 10000
+    python3 collector/collector.py --insecure --proto tcp --port 9000 --expect 10000
+
+It has no TLS or UDP authentication, so like the C++ programs it refuses to
+run unless --insecure says that accepting unauthenticated data is intended.
 """
 from __future__ import annotations
 
@@ -280,7 +283,14 @@ def main() -> int:
     p.add_argument("--port", type=int, default=9000)
     p.add_argument("--expect", type=int, default=0, help="exit after N records")
     p.add_argument("--duration", type=float, default=0, help="exit after S seconds")
+    p.add_argument("--insecure", action="store_true",
+                   help="required: this collector has no authentication and accepts data from anyone")
     args = p.parse_args()
+    if not args.insecure:
+        print("collector.py: refusing to start. It has no TLS or UDP authentication, so it accepts data "
+              "from anyone;\n  use the C++ collector with --tls-* or --udp-keys, or add --insecure "
+              "(testing only).", file=sys.stderr)
+        return 2
 
     s = serve(args)
     print(json.dumps({

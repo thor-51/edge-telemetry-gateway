@@ -14,7 +14,7 @@ The evidence column names real tests, like `TlsRejects.ExpiredDeviceCertificate`
 
 - **Gateway** (one per device): batches readings into frames and sends them to the collector. Over TCP it keeps unacknowledged frames and resends them; over UDP it sends and forgets. It accepts nothing from the network except ACKs and NACKs, which only affect which frames it resends.
 - **Collector**: receives frames from many devices, checks them, removes duplicates, records sequence gaps, and optionally forwards readings to an MQTT broker.
-- **Security is opt-in.** Both programs default to plaintext. Everything below assumes TLS (`--tls-*`) or UDP keys (`--udp-key`, `--udp-keys`) are configured, except where a row says "plaintext".
+- **Secure by default.** The gateway, the collector and the Python collector refuse to start without credentials (TLS certificates, or UDP keys) unless `--insecure` is given, and print a warning when it is. Everything below assumes credentials are configured, except where a row says "with `--insecure`".
 
 ## What is being protected
 
@@ -63,7 +63,7 @@ The evidence column names real tests, like `TlsRejects.ExpiredDeviceCertificate`
 |---|---|---|---|---|---|
 | T1 | Change readings in transit (TCP) | A1 | TLS 1.3 authenticates every record (AEAD). A changed record ends the connection; the gateway reconnects and resends from its window. | ⚠️ | Provided by OpenSSL, not tested separately here. Resend after a broken connection: `TlsChaos.RepeatedResetsLoseNothing` |
 | T2 | Change readings in transit (UDP), even fixing up the CRC | A1 | The tag covers the header, records, CRC and timestamp, and is compared in constant time. | ✅ | `UdpAuth.EverySingleBitFlipIsRejected`, `UdpAuth.TruncatedOrExtendedDatagramsAreRejected`, `UdpAuthEndToEnd.AlteredRecordingsAreRejected`, `UdpAuth.TagIsTruncatedHmacSha256OverLabelFrameAndTimestamp` |
-| T3 | Forge an ACK so the gateway discards frames that never arrived | A1 | Under TLS, ACKs travel inside the authenticated connection, so only the real collector can produce one. ACKs for another device or session are ignored. | ⚠️ TLS, ❌ plaintext | Follows from T1 and S4; no separate test. In plaintext, anyone on the path can do it ([G1](#open-gaps)). |
+| T3 | Forge an ACK so the gateway discards frames that never arrived | A1 | Under TLS, ACKs travel inside the authenticated connection, so only the real collector can produce one. ACKs for another device or session are ignored. | ⚠️ TLS, ❌ with `--insecure` | Follows from T1 and S4; no separate test. With `--insecure`, anyone on the path can do it. |
 | T4 | Accidental damage (bit flips, truncation) | — | CRC-32 on every frame; over TCP, a NACK gets an intact copy resent; over UDP with keys, the tag catches it first. | ✅ | `Protocol.EverySingleBitFlipIsRejected`, `EndToEnd.TcpCorruptFramesAreRecoveredByNack`, `TlsEndToEnd.CorruptedFramesAreRecoveredByNack`, `UdpAuthEndToEnd.DamageInTransitIsCaughtByTheTag` |
 
 ### Replay
@@ -91,7 +91,7 @@ The evidence column names real tests, like `TlsRejects.ExpiredDeviceCertificate`
 | D2 | Open connections that never finish the TLS handshake, to block other devices | A2 | Handshakes run non-blocking in the collector's poll loop, and unfinished ones are dropped after 5 s. | ✅ | `TlsCollector.SilentConnectionsTimeOutWithoutBlockingOthers` |
 | D3 | Take the MQTT broker down to stall the collector | A2 | The bridge's queue is bounded and never blocks the collector: when full, messages are dropped and counted. | ✅ | `MqttBridge.DeadBrokerNeverStallsTheCollector` |
 | D4 | Fill the collector's memory with out-of-order frames | A3 | Each session's buffer of early frames is capped (`max_ahead`). | ⚠️ | Bounded in code (`src/collector.cpp`); no test targets the cap directly. |
-| D5 | Fill the collector's memory by inventing sessions | A2 plaintext, A3 | Sequence state is kept per (device, session) and never evicted. With TLS or UDP keys, only real devices can create sessions, at most 65,536 each. In plaintext, anyone can. | ❌ | [Gap G6](#open-gaps) |
+| D5 | Fill the collector's memory by inventing sessions | A2 with `--insecure`, A3 | Sequence state is kept per (device, session) and never evicted. With TLS or UDP keys, only real devices can create sessions, at most 65,536 each. With `--insecure`, anyone can. | ❌ | [Gap G6](#open-gaps) |
 | D6 | Exhaust the collector's CPU or file descriptors with handshakes, connections or datagrams | A2 | Nothing gets through, but the work is still done: there's no limit on connections and no per-source rate limit. Unknown UDP devices are rejected before any HMAC work. | ❌ | [Gap G5](#open-gaps) |
 | D7 | Drop or delay traffic | A1 | Can't be prevented. Over TCP, nothing is lost: the gateway buffers and resends after reconnecting. Over UDP, losses show up as counted sequence gaps. | ✅ (detected) | `TlsChaos.RepeatedResetsLoseNothing`, `Chaos.AcksDeliverEveryRecordExactlyOnceDespiteRepeatedResets`, `Chaos.UdpLossOnThePathShowsUpAsSequenceGaps` |
 
@@ -103,16 +103,17 @@ The gateway accepts no commands from the network (only ACKs and NACKs, which can
 
 | # | gap | risk | what closing it would take |
 |---|---|---|---|
-| G1 | **Plaintext is the default.** Without the TLS or key flags, anyone can send data as any device, forge ACKs (T3) and grow the collector's state (D5). | High if deployed as is | A `--require-auth` default: refuse to start without TLS or UDP keys unless `--insecure` is given. |
+| G1 | ~~Plaintext was the default.~~ **Fixed:** the programs refuse to start without credentials unless `--insecure` is given (see [below](#fixed-while-writing-this)). | — | — |
 | G2 | **No certificate revocation.** A stolen device's certificate stays valid until it expires. | Medium | Load a CRL and set `X509_V_FLAG_CRL_CHECK`, plus a test with a revoked certificate. Until then, issue short-lived certificates. |
 | G3 | **UDP is not encrypted** (I2). | Medium, depends on the data | Switch from HMAC to an AEAD cipher (AES-GCM or ChaCha20-Poly1305). The care is in the nonce: never reuse one with the same key, for example a random 64-bit value per session plus the frame's sequence number. Or use TCP with TLS when the readings are sensitive. |
 | G4 | **UDP replay across a restart depends on clocks.** An attacker who can shift the collector's clock (for example by spoofing NTP) widens the replay window. | Low to medium | Authenticated time (NTS), or persist the per-session sequence state so a restart doesn't forget it. |
 | G5 | **No limit on connections and no rate limiting** (D6). | Medium | A cap on concurrent connections and handshakes per source address, and on datagrams per source. A firewall in front of the collector covers much of this today. |
-| G6 | **Session state is never evicted** (D5). | Low with authentication, high in plaintext | Evict sessions idle for longer than the UDP time window. That is safe for replays because the timestamp then rejects their old frames. |
-| G7 | **The Python collector and the MQTT bridge speak plaintext.** | Medium | MQTT over TLS with client certificates or credentials, and TLS in `collector/collector.py` (Python's `ssl` module). |
+| G6 | **Session state is never evicted** (D5). | Low with authentication, high with `--insecure` | Evict sessions idle for longer than the UDP time window. That is safe for replays because the timestamp then rejects their old frames. |
+| G7 | **The Python collector and the MQTT bridge speak plaintext.** The Python collector only runs with `--insecure`. | Medium | MQTT over TLS with client certificates or credentials, and TLS in `collector/collector.py` (Python's `ssl` module). |
 | G8 | **Keys never change.** No rotation for UDP keys, and no tooling to renew certificates. | Low to medium | Key ids in the trailer so old and new keys overlap during a rotation, and a renewal script. |
 | G9 | **TLS tampering and replay are trusted to OpenSSL** (T1, R3, and through them T3). | Low | A test that flips a byte inside a TLS record through the chaos proxy and checks that the connection is dropped and the data resent. |
 
 ## Fixed while writing this
 
 - **TLS private keys had no permission check**, while UDP keys did. Both programs now refuse a TLS private key that other users can read or write (`Tls.RefusesAPrivateKeyOthersCanRead`).
+- **Plaintext was the default (G1).** It was the gap with the widest reach: forged data, forged ACKs (T3) and unbounded state (D5) were all one missing flag away. Now the gateway, the collector and the Python collector refuse to start without credentials unless `--insecure` says that is intended, and `--insecure` together with credentials is an error, so a configuration can't be ambiguous. Checked through the real programs by step 6 of `scripts/tls_smoke_test.sh`, which runs in CI.

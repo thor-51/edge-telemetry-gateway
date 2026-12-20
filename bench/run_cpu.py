@@ -26,11 +26,20 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def insecure_flag(build: Path) -> list[str]:
+    """--insecure if this build has it. Builds from before secure-by-default
+    don't know the flag (and don't need it), and this script is also used to
+    measure older builds for before/after comparisons."""
+    help_text = subprocess.run([str(build / "etg-gateway"), "--help"], capture_output=True, text=True).stderr
+    return ["--insecure"] if "--insecure" in help_text else []
+
+
 def run(build: Path, port: int, rate: int, duration: float) -> dict:
-    col = subprocess.Popen([str(build / "etg-collector"), "--port", str(port), "--duration", str(duration + 4)],
+    plain = insecure_flag(build)
+    col = subprocess.Popen([str(build / "etg-collector")] + plain + ["--port", str(port), "--duration", str(duration + 4)],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(0.3)
-    gw = subprocess.Popen([str(build / "etg-gateway"), "--port", str(port), "--rate", str(rate),
+    gw = subprocess.Popen([str(build / "etg-gateway")] + plain + ["--port", str(port), "--rate", str(rate),
                            "--duration", str(duration)],
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     out = gw.stdout.read()

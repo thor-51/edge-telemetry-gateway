@@ -33,14 +33,14 @@ WINDOW_RECORDS = 64 * RECORDS_PER_FRAME
 
 def run(build: Path, port: int, delay_ms: int, ack: bool, duration: float, window: int = 64) -> dict:
     col_port, proxy_port = port, port + 1
-    col = subprocess.Popen([str(build / "etg-collector"), "--port", str(col_port), "--duration", str(duration + 5)],
+    col = subprocess.Popen([str(build / "etg-collector"), "--insecure", "--port", str(col_port), "--duration", str(duration + 5)],
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     time.sleep(0.3)
     proxy = subprocess.Popen([str(build / "etg-chaos-proxy"), "--listen-port", str(proxy_port),
                               "--upstream-port", str(col_port), "--delay-ms", str(delay_ms)],
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     time.sleep(0.3)
-    gw = subprocess.run([str(build / "etg-gateway"), "--port", str(proxy_port), "--rate", "0",
+    gw = subprocess.run([str(build / "etg-gateway"), "--insecure", "--port", str(proxy_port), "--rate", "0",
                          "--overflow", "block", "--heartbeat-ms", "0", "--duration", str(duration),
                          "--ack" if ack else "--no-ack", "--window-frames", str(window)],
                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True)
