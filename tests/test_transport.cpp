@@ -4,6 +4,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "etg/cli.hpp"
 #include "etg/transport.hpp"
 
 namespace {
@@ -68,3 +69,18 @@ TEST(Transport, ParseProto) {
 }
 
 }  // namespace
+
+// ---- Command-line arguments ---------------------------------------------------
+
+TEST(Cli, AcceptsBothNameValueSpellings) {
+    std::vector<std::string> in = {"etg-gateway", "--port=9000", "--host", "collector", "--tls-server-name=a=b",
+                                   "--insecure", "-x=1", "--=odd", "plain=word"};
+    std::vector<char*> raw;
+    for (auto& s : in) raw.push_back(s.data());
+    etg::cli::Args args(static_cast<int>(raw.size()), raw.data());
+    std::vector<std::string> out(args.argv(), args.argv() + args.argc());
+    const std::vector<std::string> want = {"etg-gateway", "--port", "9000", "--host", "collector",
+                                           "--tls-server-name", "a=b", "--insecure", "-x=1", "--=odd", "plain=word"};
+    EXPECT_EQ(out, want);
+    EXPECT_EQ(args.argv()[args.argc()], nullptr) << "argv must stay null-terminated";
+}

@@ -13,6 +13,7 @@
 #include <string>
 #include <thread>
 
+#include "etg/cli.hpp"
 #include "etg/chaos_proxy.hpp"
 
 namespace {
@@ -42,6 +43,9 @@ int main(int argc, char** argv) {
     cfg.upstream_port = 9000;
     double duration_s = 0;
 
+    etg::cli::Args args(argc, argv);  // also accept --name=value
+    argc = args.argc();
+    argv = args.argv();
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto val = [&]() -> const char* {
