@@ -245,6 +245,7 @@ void Gateway::sender_loop() {
     using proto::FrameType;
 
     Transport transport(cfg_.proto, cfg_.host, cfg_.port, cfg_.connect_timeout_ms, cfg_.send_timeout_ms);
+    if (cfg_.tls != nullptr && cfg_.proto == Proto::Tcp) transport.set_tls(cfg_.tls, cfg_.tls_server_name);
     Backoff backoff(cfg_.backoff_initial_ms, cfg_.backoff_max_ms, cfg_.seed);
     XorShift64 fault_rng(cfg_.seed ^ 0xFA017ull);
     const bool ack_mode = cfg_.ack && cfg_.proto == Proto::Tcp;
@@ -395,8 +396,21 @@ void Gateway::sender_loop() {
         if (!transport.connected()) {
             if (!pending && (!ack_mode || window_.empty())) continue;
             if (!transport.connect()) {
+                if (transport.last_connect_failed_tls()) {
+                    bump(tls_failures_);
+                    std::lock_guard<std::mutex> lock(tls_error_mu_);
+                    last_tls_error_ = transport.last_tls_error();
+                }
                 if (!sleep_unless_stopped(backoff.next_delay_ms())) break;
                 continue;
+            }
+            if (transport.tls_enabled()) {
+                const std::uint64_t us = transport.last_handshake_us();
+                bump(tls_handshakes_);
+                bump(tls_handshake_us_total_, us);
+                if (us > tls_handshake_us_max_.load(std::memory_order_relaxed)) {
+                    tls_handshake_us_max_.store(us, std::memory_order_relaxed);
+                }
             }
             bump(connects_);
             if (ever_connected) bump(reconnects_);
@@ -470,6 +484,11 @@ void Gateway::sender_loop() {
     sender_done_.store(true, std::memory_order_release);
 }
 
+std::string Gateway::last_tls_error() const {
+    std::lock_guard<std::mutex> lock(tls_error_mu_);
+    return last_tls_error_;
+}
+
 GatewayStats Gateway::stats() const noexcept {
     constexpr auto r = std::memory_order_relaxed;
     GatewayStats s;
@@ -492,6 +511,10 @@ GatewayStats Gateway::stats() const noexcept {
     s.ack_timeouts = ack_timeouts_.load(r);
     s.window_full_stalls = window_full_stalls_.load(r);
     s.nack_resends = nack_resends_.load(r);
+    s.tls_handshakes = tls_handshakes_.load(r);
+    s.tls_failures = tls_failures_.load(r);
+    s.tls_handshake_us_total = tls_handshake_us_total_.load(r);
+    s.tls_handshake_us_max = tls_handshake_us_max_.load(r);
     return s;
 }
 

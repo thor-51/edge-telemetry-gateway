@@ -67,8 +67,59 @@ Transport::Transport(Proto proto, std::string host, std::uint16_t port, int conn
       connect_timeout_ms_(connect_timeout_ms),
       send_timeout_ms_(send_timeout_ms) {}
 
+namespace {
+// Milliseconds left until `deadline`, at least 0.
+int ms_left(std::chrono::steady_clock::time_point deadline) {
+    const auto left =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+    return left > 0 ? static_cast<int>(left) : 0;
+}
+
+// Waits for the direction a TLS call asked for. False on timeout or error.
+bool wait_for(int fd, tls::Io want, std::chrono::steady_clock::time_point deadline) {
+    for (;;) {
+        const int left = ms_left(deadline);
+        if (left == 0) return false;
+        pollfd pfd{fd, static_cast<short>(want == tls::Io::WantWrite ? POLLOUT : POLLIN), 0};
+        const int rc = ::poll(&pfd, 1, left);
+        if (rc < 0 && errno == EINTR) continue;
+        return rc == 1;
+    }
+}
+}  // namespace
+
+void Transport::set_tls(std::shared_ptr<const tls::Context> ctx, std::string server_name) {
+    tls_ctx_ = std::move(ctx);
+    tls_server_name_ = server_name.empty() ? host_ : std::move(server_name);
+}
+
+bool Transport::tls_handshake(int fd) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline = start + std::chrono::milliseconds(connect_timeout_ms_);
+    session_ = tls::Session::client(*tls_ctx_, fd, tls_server_name_, &tls_error_);
+    if (!session_.valid()) return false;
+    for (;;) {
+        const tls::Io io = session_.handshake();
+        if (io == tls::Io::Ok) break;
+        if ((io == tls::Io::WantRead || io == tls::Io::WantWrite) && wait_for(fd, io, deadline)) continue;
+        if (io == tls::Io::Closed) {
+            tls_error_ = "TLS handshake failed: connection closed by peer";
+        } else if (io == tls::Io::Error) {
+            tls_error_ = session_.error();
+        } else {
+            tls_error_ = "TLS handshake timed out";
+        }
+        session_.reset();
+        return false;
+    }
+    handshake_us_ = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+    return true;
+}
+
 bool Transport::connect() {
     if (sock_.valid()) return true;
+    tls_failed_ = false;
 
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
@@ -116,7 +167,6 @@ bool Transport::connect() {
         }
         if (rc != 0) { last_errno_ = errno; continue; }
 
-        set_nonblocking(s.get(), false);
         int one = 1;
         // Frames are already batched; do not let Nagle add another delay.
         ::setsockopt(s.get(), IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
@@ -125,15 +175,45 @@ bool Transport::connect() {
         tv.tv_sec = send_timeout_ms_ / 1000;
         tv.tv_usec = (send_timeout_ms_ % 1000) * 1000;
         ::setsockopt(s.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+        if (tls_ctx_ != nullptr) {
+            // TLS stays non-blocking: every wait is a poll() with a deadline.
+            if (!tls_handshake(s.get())) {
+                tls_failed_ = true;
+                last_errno_ = ECONNABORTED;
+                continue;  // try the next address, if any
+            }
+        } else {
+            set_nonblocking(s.get(), false);  // plaintext uses blocking send with SO_SNDTIMEO
+        }
         sock_ = std::move(s);
         break;
     }
     ::freeaddrinfo(res);
+    if (sock_.valid()) tls_failed_ = false;  // a later address may have worked
     return sock_.valid();
+}
+
+SendResult Transport::tls_send_all(const std::uint8_t* data, std::size_t len) noexcept {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(send_timeout_ms_);
+    std::size_t sent = 0;
+    while (sent < len) {
+        std::size_t n = 0;
+        const tls::Io io = session_.write(data + sent, len - sent, n);
+        sent += n;
+        if (io == tls::Io::Ok) continue;
+        // A stalled link (no progress before the send timeout) is treated
+        // like a broken one, exactly as on the plaintext path.
+        if ((io == tls::Io::WantWrite || io == tls::Io::WantRead) && wait_for(sock_.get(), io, deadline)) continue;
+        last_errno_ = io == tls::Io::Error ? EPROTO : EPIPE;
+        close();
+        return SendResult::Failed;
+    }
+    return SendResult::Ok;
 }
 
 SendResult Transport::send_all(const std::uint8_t* data, std::size_t len) noexcept {
     if (!sock_.valid()) return SendResult::Failed;
+    if (session_.valid()) return tls_send_all(data, len);
 
     if (proto_ == Proto::Udp) {
         // One frame per datagram. ECONNREFUSED (no listener) is reported on a
@@ -163,6 +243,15 @@ SendResult Transport::send_all(const std::uint8_t* data, std::size_t len) noexce
 
 long Transport::recv_some(std::uint8_t* buf, std::size_t cap) noexcept {
     if (!sock_.valid()) return -1;
+    if (session_.valid()) {
+        std::size_t got = 0;
+        const tls::Io io = session_.read(buf, cap, got);
+        if (io == tls::Io::Ok) return static_cast<long>(got);
+        if (io == tls::Io::WantRead || io == tls::Io::WantWrite) return 0;
+        last_errno_ = io == tls::Io::Closed ? ECONNRESET : EPROTO;
+        close();
+        return -1;
+    }
     for (;;) {
         const ssize_t n = ::recv(sock_.get(), buf, cap, MSG_DONTWAIT);
         if (n > 0) return static_cast<long>(n);
@@ -176,6 +265,26 @@ long Transport::recv_some(std::uint8_t* buf, std::size_t cap) noexcept {
 
 void Transport::close_gracefully(int timeout_ms) noexcept {
     if (!sock_.valid()) return;
+    if (session_.valid()) {
+        // close_notify, then the same half-close-and-drain as plaintext, so
+        // a RST can't make the collector discard the tail of the stream.
+        session_.shutdown();
+        if (::shutdown(sock_.get(), SHUT_WR) == 0) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+            std::uint8_t sink[512];
+            for (;;) {
+                std::size_t got = 0;
+                const tls::Io io = session_.read(sink, sizeof sink, got);
+                if (io == tls::Io::Ok) continue;
+                if ((io == tls::Io::WantRead || io == tls::Io::WantWrite) && wait_for(sock_.get(), io, deadline)) {
+                    continue;
+                }
+                break;  // peer closed, error or timeout
+            }
+        }
+        close();
+        return;
+    }
     if (proto_ == Proto::Tcp && ::shutdown(sock_.get(), SHUT_WR) == 0) {
         std::uint8_t sink[512];
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
