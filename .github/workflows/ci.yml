@@ -36,6 +36,8 @@ jobs:
         run: ctest --test-dir build --output-on-failure -j2
       - name: Interop test (C++ gateway -> Python collector)
         run: scripts/interop_test.sh build
+      - name: Threat model cites only tests that exist
+        run: python3 scripts/check_threat_model.py build
       - name: Security smoke test (TLS and UDP authentication through the real programs)
         run: scripts/tls_smoke_test.sh build
       - name: Broker tests really ran (not skipped)
