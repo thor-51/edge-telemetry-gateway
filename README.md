@@ -299,7 +299,7 @@ The tests check the output against the text format's rules (names, labels, HELP 
 
 ## Testing
 
-There are 138 GoogleTest cases in two binaries, plus a cross-language interop script and a security smoke test that runs the real programs with TLS and with UDP authentication.
+There are 157 GoogleTest cases in two binaries, plus a cross-language interop script and a security smoke test that runs the real programs with TLS and with UDP authentication.
 
 | area | what is checked |
 |---|---|
@@ -441,6 +441,7 @@ The gateway's JSON summary also reports `cpu_s`, `cpu_pct_of_core` and `cpu_ns_p
 ```bash
 python3 bench/run_scale.py --devices 10 100 1000 2000 5000 --tls both          # 20 readings/s per device
 python3 bench/run_scale.py --devices 10 100 1000 2000 5000 --total-rate 20000  # the same total for every N
+python3 bench/run_scale.py --devices 1000 5000 --event-loop poll epoll          # old loop vs new, same build
 ```
 
 **First finding: a reconnecting fleet overflowed the listen queue.** The collector called `listen()` with a backlog of 16. When more devices connect at once (after a collector restart or a network outage), the kernel drops the SYNs that don't fit and each of those devices retries only after 1, 2, 4… seconds. Measured before and after, 20 readings/s per device:
@@ -453,26 +454,36 @@ python3 bench/run_scale.py --devices 10 100 1000 2000 5000 --total-rate 20000  #
 
 The fix is a backlog of 4096 (the kernel lowers it to its own limit: `net.core.somaxconn` on Linux, 128 by default on macOS). The collector also now accepts everything waiting in one loop round (up to 256) instead of one connection per round; measured separately, that part is minor (2000 TLS devices: 1.82 s → 1.35 s). With TLS, the remaining connect time is handshake CPU, about 0.7 ms per device here. `Collector.ListenQueueHoldsAReconnectBurst` opens 120 connections while the collector isn't accepting: with the old backlog only 17 got through.
 
-**Second finding: the collector's cost grows with connections, not with traffic.** Same 20,000 readings/s (2,000 frames/s) in total, split across more devices ([raw numbers](bench/results-scale-fixed-rate-linux-x86_64.json)):
+**Second finding: the collector's cost grew with connections, not with traffic, so the event loop changed.** With `poll()`, every time any socket had data the collector rebuilt the full fd list and walked every connection, so each wakeup cost O(connections). It now uses `epoll` on Linux and `kqueue` on macOS (`include/etg/event_loop.hpp`): sockets are registered once, and a wakeup returns only the ones that are ready. Both are level-triggered like `poll()`, so the rest of the loop kept its semantics. TLS handshake timeouts moved from a scan of every client to a queue in accept order, which touches only the expired ones. `--event-loop poll` keeps the old loop, so the same build measures both.
 
-| devices | collector CPU | CPU per frame | peak memory | p50 / p99 latency |
+The same 20,000 readings/s (2,000 frames/s) in total, split across more devices ([raw numbers](bench/results-scale-fixed-rate-linux-x86_64.json)):
+
+| devices | `poll()`: collector CPU | CPU per frame | `epoll`: collector CPU | CPU per frame | p99 latency, poll → epoll |
+|---|---|---|---|---|---|
+| 10 | 2.2% | 11 µs | 2.6% | 13 µs | 0.12 → 0.07 ms |
+| 100 | 4.1% | 21 µs | 3.0% | 15 µs | 0.10 → 0.09 ms |
+| 1,000 | 69.1% | 346 µs | **2.4%** | 12 µs | 0.32 → 0.09 ms |
+| 2,000 | 98.6% | 494 µs | **3.0%** | 15 µs | 0.87 → 0.10 ms |
+| 5,000 | 96.6% | 485 µs | **2.3%** | 12 µs | 1.67 → 0.11 ms |
+
+With `poll()`, going from 10 to 1,000 connections made each frame over 30× more expensive, and from 2,000 on the collector needed a whole core for traffic that 10 connections carry with 2%. With `epoll` the cost per frame is flat at 11–15 µs from 10 to 5,000 devices: an idle connection costs memory, not CPU. With every device sending 20 readings/s, so the traffic grows with the fleet ([raw numbers](bench/results-scale-linux-x86_64.json)):
+
+| devices, readings/s | plaintext: `poll()` → `epoll` CPU | p50 / p99 | TLS: `poll()` → `epoll` CPU | p50 / p99 |
 |---|---|---|---|---|
-| 10 | 2.6% | 13 µs | 6.3 MB | 0.03 / 0.10 ms |
-| 100 | 5.9% | 30 µs | 6.7 MB | 0.04 / 0.17 ms |
-| 1,000 | 64.6% | 324 µs | 10.7 MB | 0.17 / 0.36 ms |
-| 2,000 | 96.3% | 483 µs | 15.2 MB | 0.40 / 0.76 ms |
-| 5,000 | 92.0% | 463 µs | 28.6 MB | 0.97 / 2.02 ms |
+| 1,000, 20k/s | 61.9% → **2.5%** | 0.18 / 0.31 → 0.03 / 0.10 ms | 69.0% → **5.3%** | 0.20 / 0.36 → 0.05 / 0.14 ms |
+| 2,000, 40k/s | 99.4% → **4.4%** | 0.44 / 0.89 → 0.03 / 0.10 ms | 89.2% → **7.9%** | 0.40 / 1.02 → 0.04 / 0.21 ms |
+| 5,000, 100k/s | 99.0% → **9.7%** | 1.35 / 2.58 → 0.02 / 0.20 ms | 73.8% → **14.8%** | 1.32 / 3.11 → 0.03 / 0.92 ms |
 
-Going from 10 to 1,000 connections makes each frame 25× more expensive, and at 2,000 connections the collector needs a whole core for traffic that 10 connections carry with 3%. The cause is the event loop: every time any socket has data, the collector rebuilds the full `poll()` list and walks every connection, so each wakeup costs O(connections). Past 2,000 the cost per frame stops rising only because the collector falls behind enough that each wakeup finds several sockets ready. Memory is fine: about 4.5 KB per plaintext connection and 47 KB per TLS connection (OpenSSL's buffers), 243 MB for 5,000 TLS devices. With 20 readings/s per device, 5,000 devices (100,000 readings/s) still arrive with a p99 of 2–3 ms ([raw numbers](bench/results-scale-linux-x86_64.json)), but at about a core of CPU. The next step is an event loop whose cost follows the number of ready sockets rather than the number of open ones (`epoll` on Linux, `kqueue` on macOS).
+At 5,000 devices, `poll()` was close to a full core and kept up only by finding several sockets ready per wakeup. Memory is unchanged: about 4.5 KB per plaintext connection and 47 KB per TLS connection (OpenSSL's buffers), 241 MB for 5,000 TLS devices. The connect times in the first table are unchanged too; with TLS they are handshake CPU. The `Poller` tests run against every backend the build has (poll and epoll on Linux, poll and kqueue on macOS), and `ETG_TEST_EVENT_LOOP=poll ctest` runs every collector test on the old loop.
 
 ## Repository layout
 
 ```
 include/etg/   ring_buffer.hpp  crc32.hpp  protocol.hpp  sensor.hpp  transport.hpp  gateway.hpp  collector.hpp
                retransmit_window.hpp  chaos_proxy.hpp  mqtt.hpp  mqtt_bridge.hpp  tls.hpp  udp_auth.hpp
-               metrics.hpp  cli.hpp  loadgen.hpp
+               metrics.hpp  cli.hpp  loadgen.hpp  event_loop.hpp
 src/           protocol.cpp  transport.cpp  gateway.cpp  collector.cpp  chaos_proxy.cpp
-               mqtt.cpp  mqtt_bridge.cpp  tls.cpp  udp_auth.cpp  metrics.cpp  loadgen.cpp  *_main.cpp
+               mqtt.cpp  mqtt_bridge.cpp  tls.cpp  udp_auth.cpp  metrics.cpp  loadgen.cpp  event_loop.cpp  *_main.cpp
 collector/     collector.py               reference collector in Python
 tests/         GoogleTest suites (unit, end-to-end, no-allocation)
 bench/         bench_ring.cpp, run_bench.py, run_window.py, run_cpu.py, run_scale.py, results-*.json
@@ -487,7 +498,7 @@ demo/          Mosquitto, Prometheus and Grafana configuration, and the dashboar
 
 ## Known limitations and next steps
 
-- **The collector's event loop costs O(connections) per wakeup.** It uses `poll()`, so with a few thousand connected devices it spends most of its CPU walking idle connections ([measured](#scaling-many-devices-one-collector)). `epoll`/`kqueue` would make that cost follow the ready sockets instead.
+- **One collector thread.** With `epoll` a single thread handles 5,000 devices at 100,000 readings/s with 10–15% of a core ([measured](#scaling-many-devices-one-collector)), so this is far from the limit, but past that the next step would be several event loops sharing the listening socket (`SO_REUSEPORT`). Sequence state is still never evicted ([G6](docs/THREAT_MODEL.md#open-gaps)).
 - **Delivery across a collector restart is at-least-once, not exactly-once.** Frames the old collector received but hadn't acknowledged yet are resent, so the new one can see up to a window's worth of records again. Exactly-once would need the collector to persist its per-session sequence state, for example next to wherever it stores the data.
 - **A corrupted final frame waits for the ACK timeout.** Both collectors NACK a frame the CRC rejects, but a gap only shows up when a later frame arrives. If the last frame of a run is corrupted, nothing reveals it, and it's resent only after the 2 s ACK timeout.
 - **The window size isn't automatic.** `--window-frames` is set by hand for the link it will run on. Adapting it to the measured round-trip time at run time, the way TCP grows its congestion window, would remove that step, within a fixed memory ceiling.

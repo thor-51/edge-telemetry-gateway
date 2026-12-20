@@ -21,6 +21,9 @@ scripts/make_certs.sh into --certs (about 30 ms each) and reuses them.
     python3 bench/run_scale.py --devices 10 100 1000 2000 5000 --tls both \\
         --out bench/results-scale-linux-x86_64.json
 
+With --event-loop poll epoll, both collector event loops are measured with
+the same build.
+
 With --total-rate the fleet sends the same total either way, so the cost of
 each extra connection shows on its own:
 
@@ -77,13 +80,16 @@ def ensure_certs(certs: Path, devices: int) -> None:
     print(f"  done in {time.time() - t0:.0f} s", file=sys.stderr)
 
 
-def run_one(build: Path, n: int, tls: bool, certs: Path, rate: float, per_frame: int, duration: float) -> dict:
+def run_one(build: Path, n: int, tls: bool, certs: Path, rate: float, per_frame: int, duration: float,
+            event_loop: str = "auto") -> dict:
     port = free_port()
     sec_col = (["--tls-ca", str(certs / "ca.crt"), "--tls-cert", str(certs / "collector.crt"),
                 "--tls-key", str(certs / "collector.key"), "--tls-handshake-timeout-ms", "30000"]
                if tls else ["--insecure"])
     sec_gen = ["--tls-dir", str(certs), "--tls-server-name", "localhost"] if tls else ["--insecure"]
-    col = subprocess.Popen([str(build / "etg-collector"), "--port", str(port)] + sec_col,
+    # Builds from before --event-loop don't know the flag: only pass it when asked.
+    loop = [] if event_loop == "auto" else ["--event-loop", event_loop]
+    col = subprocess.Popen([str(build / "etg-collector"), "--port", str(port)] + sec_col + loop,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     time.sleep(0.3)
     gen = subprocess.Popen([str(build / "etg-loadgen"), "--port", str(port), "--devices", str(n),
@@ -112,6 +118,7 @@ def run_one(build: Path, n: int, tls: bool, certs: Path, rate: float, per_frame:
     return {
         "devices": n,
         "tls": tls,
+        "event_loop": summary.get("event_loop", "poll"),
         "connected": connected["devices_connected"],
         "connect_failures": connected["connect_failures"],
         "connect_s": round(connected["connect_s"], 3),
@@ -142,6 +149,8 @@ def main() -> int:
                          "so only the number of connections changes between runs")
     ap.add_argument("--records-per-frame", type=int, default=10)
     ap.add_argument("--duration", type=float, default=10)
+    ap.add_argument("--event-loop", nargs="+", default=["auto"],
+                    help="collector event loops to compare, e.g. --event-loop poll epoll (default auto)")
     ap.add_argument("--out", type=Path)
     args = ap.parse_args()
 
@@ -157,17 +166,18 @@ def main() -> int:
         ensure_certs(args.certs, max(args.devices))
 
     rows = []
-    hdr = f"{'devices':>7} {'tls':>3} {'connect_s':>9} {'readings/s':>10} {'cpu%':>6} {'us/frame':>8} " \
+    hdr = f"{'loop':>6} {'devices':>7} {'tls':>3} {'connect_s':>9} {'readings/s':>10} {'cpu%':>6} {'us/frame':>8} " \
           f"{'rss_mb':>7} {'p50_ms':>7} {'p99_ms':>8} {'lost':>5} {'failed':>6}"
     print(hdr)
-    for tls in modes:
-        for n in args.devices:
-            rate = args.total_rate / n if args.total_rate else args.rate
-            r = run_one(args.build, n, tls, args.certs, rate, args.records_per_frame, args.duration)
-            rows.append(r)
-            print(f"{r['devices']:>7} {'on' if tls else 'off':>3} {r['connect_s']:>9.3f} {r['readings_per_s']:>10} "
-                  f"{r['cpu_pct']:>6.1f} {r['cpu_us_per_frame']:>8.2f} {r['rss_mb']:>7.1f} {r['p50_ms']:>7.2f} "
-                  f"{r['p99_ms']:>8.2f} {r['lost']:>5} {r['connect_failures']:>6}", flush=True)
+    for loop in args.event_loop:
+        for tls in modes:
+            for n in args.devices:
+                rate = args.total_rate / n if args.total_rate else args.rate
+                r = run_one(args.build, n, tls, args.certs, rate, args.records_per_frame, args.duration, loop)
+                rows.append(r)
+                print(f"{r['event_loop']:>6} {r['devices']:>7} {'on' if tls else 'off':>3} {r['connect_s']:>9.3f} {r['readings_per_s']:>10} "
+                      f"{r['cpu_pct']:>6.1f} {r['cpu_us_per_frame']:>8.2f} {r['rss_mb']:>7.1f} {r['p50_ms']:>7.2f} "
+                      f"{r['p99_ms']:>8.2f} {r['lost']:>5} {r['connect_failures']:>6}", flush=True)
 
     if args.out:
         result = {

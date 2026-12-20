@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <deque>
 #include <memory>
 #include <utility>
 
@@ -126,6 +127,14 @@ bool Collector::open(std::string* err) {
         if (::listen(sock_.get(), kListenBacklog) != 0) return fail("listen");
         // Non-blocking, so the loop can accept everything that is waiting.
         ::fcntl(sock_.get(), F_SETFL, ::fcntl(sock_.get(), F_GETFL, 0) | O_NONBLOCK);
+        std::string perr;
+        poller_ = Poller::create(cfg_.event_loop, &perr);
+        if (!poller_) {
+            if (err) *err = perr;
+            sock_.reset();
+            return false;
+        }
+        if (!poller_->add(sock_.get(), ~std::uint64_t{0}, false)) return fail("event loop");
     }
 
     socklen_t len = sizeof addr;
@@ -296,6 +305,8 @@ struct Collector::Client {
     bool handshaking = false;
     bool want_write = false;       // TLS asked to be called again when writable
     bool more_to_read = false;     // TLS: stopped reading before WantRead
+    bool write_registered = false; // the poller is watching for writability
+    bool pending_listed = false;   // on the list of clients with data left over
     std::uint64_t accepted_us = 0;
     int device_id = -1;            // from the certificate; -1 = plaintext, any device
     std::vector<std::uint8_t> out; // TLS: control frames not yet written
@@ -436,141 +447,219 @@ bool Collector::process_bytes(Client& c, const std::uint8_t* data, std::size_t n
 }
 
 void Collector::run_tcp(const std::atomic<bool>& stop, std::uint64_t expect, std::uint64_t deadline_us) {
-    std::vector<Client> clients;
-    std::vector<pollfd> pfds;
+    // Clients live in slots. A slot's token (generation << 32 | index)
+    // identifies it in poller events, in the list of TLS clients with data
+    // left over, and in the handshake queue. Freeing a slot bumps its
+    // generation, so anything still holding the old token finds nothing,
+    // even if the slot has been reused by then.
+    struct Slot {
+        std::unique_ptr<Client> client;
+        std::uint32_t gen = 0;
+    };
+    std::vector<Slot> slots;
+    std::vector<std::uint32_t> free_slots;
+    constexpr std::uint64_t kListenerToken = ~std::uint64_t{0};
+    auto token_of = [&](std::uint32_t idx) { return (std::uint64_t{slots[idx].gen} << 32) | idx; };
+    auto lookup = [&](std::uint64_t token, std::uint32_t& idx) -> Client* {
+        idx = static_cast<std::uint32_t>(token & 0xFFFFFFFFu);
+        if (idx >= slots.size() || slots[idx].gen != static_cast<std::uint32_t>(token >> 32)) return nullptr;
+        return slots[idx].client.get();
+    };
+
+    Poller& poller = *poller_;
+    std::vector<Poller::Event> events;
+    std::vector<std::uint64_t> pending, pending_now;  // TLS clients with decrypted data left over
+    // Handshakes in accept order. The timeout is the same for everyone, so
+    // the oldest is at the front and expiry checks touch only expired ones.
+    std::deque<std::pair<std::uint64_t, std::uint64_t>> handshakes;  // (accepted_us, token)
     std::array<std::uint8_t, 64 * 1024> buf{};
     const bool use_tls = cfg_.tls != nullptr;
     const std::uint64_t handshake_timeout_us = static_cast<std::uint64_t>(cfg_.tls_handshake_timeout_ms) * 1000;
 
-    while (!done(stop, expect, deadline_us)) {
-        pfds.clear();
-        pfds.push_back({sock_.get(), POLLIN, 0});
-        bool busy = false;  // a TLS client has decrypted data left over: don't sleep
-        for (const auto& c : clients) {
-            pfds.push_back({c.sock.get(), static_cast<short>(POLLIN | (c.want_write ? POLLOUT : 0)), 0});
-            busy = busy || c.more_to_read;
-        }
-
-        const int rc = ::poll(pfds.data(), pfds.size(), busy ? 0 : 50);
-        if (rc < 0) continue;
-
-        // Accept everything waiting (up to a cap), not one per round: with one
-        // per round a burst of N connections takes N rounds, each of which
-        // also walks every connected client.
-        for (int a = 0; a < kMaxAcceptsPerRound && (pfds[0].revents & POLLIN); ++a) {
-            Socket s(::accept(sock_.get(), nullptr, nullptr));
-            if (!s.valid()) break;  // EAGAIN: nothing left (or an error; retried next round)
+    // Everything one client does when it is ready (or has data left over).
+    // Returns false if the client is gone.
+    auto service = [&](Client& c, bool readable, bool writable) {
+        if (c.handshaking) {
+            if (!readable && !writable) return true;
+            const tls::Io io = c.tls.handshake();
+            if (io == tls::Io::WantRead || io == tls::Io::WantWrite) {
+                c.want_write = io == tls::Io::WantWrite;
+                return true;
+            }
+            if (io != tls::Io::Ok) {
+                reject_tls(c, io == tls::Io::Closed ? "TLS handshake failed: connection closed by peer" : c.tls.error(),
+                           false);
+                return false;
+            }
+            c.handshaking = false;
+            c.want_write = false;
+            c.device_id = c.tls.peer_device_id();
+            if (c.device_id < 0) {
+                reject_tls(c, std::string("client certificate CN is not ") + tls::kDeviceCnPrefix + "<id>", false);
+                return false;
+            }
             {
-                set_nosigpipe(s.get());
-                Client c;
-                c.decoder = std::make_unique<proto::StreamDecoder>();
-                if (use_tls) {
-                    ::fcntl(s.get(), F_SETFL, ::fcntl(s.get(), F_GETFL, 0) | O_NONBLOCK);
-                    std::string err;
-                    c.tls = tls::Session::server(*cfg_.tls, s.get(), &err);
-                    c.handshaking = true;
-                    c.accepted_us = now_us();
-                    if (!c.tls.valid()) {
-                        reject_tls(c, err, false);
-                        s.reset();
-                    }
-                }
-                if (s.valid()) {
-                    c.sock = std::move(s);
-                    clients.push_back(std::move(c));
-                    std::lock_guard<std::mutex> lock(mu_);
-                    ++stats_.connections;
-                }
+                std::lock_guard<std::mutex> lock(mu_);
+                ++stats_.tls_handshakes;
             }
+            c.more_to_read = true;  // data may have followed the handshake
         }
 
-        // pfds[i + 1] corresponds to clients[i] as they were before accept.
-        const std::size_t polled = pfds.size() - 1;
-        for (std::size_t i = 0; i < clients.size(); ++i) {
-            Client& c = clients[i];
-            const short revents = i < polled ? pfds[i + 1].revents : 0;
+        if (!c.tls.valid()) {
+            // Plaintext: one recv per readiness. Level-triggered, so anything
+            // left in the socket is reported again on the next wait.
+            if (!readable) return true;
+            const ssize_t n = ::recv(c.sock.get(), buf.data(), buf.size(), 0);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return true;
+            if (n <= 0) return false;  // peer closed, or an error
+            return process_bytes(c, buf.data(), static_cast<std::size_t>(n));
+        }
 
-            if (c.handshaking) {
-                if (now_us() - c.accepted_us > handshake_timeout_us) {
-                    reject_tls(c, "TLS handshake timed out", true);
-                    continue;
-                }
-                if (!(revents & (POLLIN | POLLOUT | POLLHUP | POLLERR)) && i < polled) continue;
-                const tls::Io io = c.tls.handshake();
-                if (io == tls::Io::WantRead || io == tls::Io::WantWrite) {
-                    c.want_write = io == tls::Io::WantWrite;
-                    continue;
-                }
-                if (io != tls::Io::Ok) {
-                    reject_tls(c, io == tls::Io::Closed ? "TLS handshake failed: connection closed by peer"
-                                                        : c.tls.error(),
-                               false);
-                    continue;
-                }
-                c.handshaking = false;
-                c.want_write = false;
-                c.device_id = c.tls.peer_device_id();
-                if (c.device_id < 0) {
-                    reject_tls(c, std::string("client certificate CN is not ") + tls::kDeviceCnPrefix + "<id>",
-                               false);
-                    continue;
-                }
-                {
-                    std::lock_guard<std::mutex> lock(mu_);
-                    ++stats_.tls_handshakes;
-                }
-                c.more_to_read = true;  // data may have followed the handshake
-            }
-
-            if (!c.tls.valid()) {
-                // Plaintext: one recv per readiness, as before.
-                if (!(revents & (POLLIN | POLLHUP | POLLERR))) continue;
-                const ssize_t n = ::recv(c.sock.get(), buf.data(), buf.size(), 0);
-                if (n <= 0) {
-                    if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-                    c.sock.reset();  // peer closed or error; removed below
-                    continue;
-                }
-                if (!process_bytes(c, buf.data(), static_cast<std::size_t>(n))) c.sock.reset();
-                continue;
-            }
-
-            // TLS: decrypted bytes can sit inside OpenSSL where poll() can't
-            // see them, so read until it says WantRead (or the per-round cap).
-            if (revents & POLLOUT) flush_tls(c);
-            if (!(revents & (POLLIN | POLLHUP | POLLERR)) && !c.more_to_read) continue;
-            c.more_to_read = false;
-            std::size_t this_round = 0;
-            while (c.sock.valid()) {
-                if (this_round >= kMaxTlsReadPerRound) {
-                    c.more_to_read = true;
-                    break;
-                }
-                std::size_t got = 0;
-                const tls::Io io = c.tls.read(buf.data(), buf.size(), got);
-                if (io == tls::Io::Ok) {
-                    this_round += got;
-                    if (!process_bytes(c, buf.data(), got)) c.sock.reset();
-                    continue;
-                }
-                if (io == tls::Io::WantWrite) c.want_write = true;
-                if (io == tls::Io::Closed || io == tls::Io::Error) {
-                    c.tls.shutdown();  // answer close_notify; then close
-                    c.sock.reset();
-                }
+        // TLS: decrypted bytes can sit inside OpenSSL where the poller can't
+        // see them, so read until it says WantRead (or the per-round cap).
+        if (writable) flush_tls(c);
+        if (!c.sock.valid()) return false;
+        if (!readable && !c.more_to_read) return true;
+        c.more_to_read = false;
+        std::size_t this_round = 0;
+        while (c.sock.valid()) {
+            if (this_round >= kMaxTlsReadPerRound) {
+                c.more_to_read = true;
                 break;
             }
-            if (c.sock.valid() && !c.out.empty()) flush_tls(c);
+            std::size_t got = 0;
+            const tls::Io io = c.tls.read(buf.data(), buf.size(), got);
+            if (io == tls::Io::Ok) {
+                this_round += got;
+                if (!process_bytes(c, buf.data(), got)) return false;
+                continue;
+            }
+            if (io == tls::Io::WantWrite) c.want_write = true;
+            if (io == tls::Io::Closed || io == tls::Io::Error) {
+                c.tls.shutdown();  // answer close_notify; then close
+                return false;
+            }
+            break;
+        }
+        if (c.sock.valid() && !c.out.empty()) flush_tls(c);
+        return c.sock.valid();
+    };
+
+    // Stops watching a client and frees its slot. fd is taken before
+    // anything closes the socket: it must leave the poller before the number
+    // can be reused by an accept.
+    auto release = [&](std::uint32_t idx, int fd) {
+        poller.remove(fd);
+        slots[idx].client->tls.reset();
+        slots[idx].client.reset();  // closes the socket, if still open
+        ++slots[idx].gen;
+        free_slots.push_back(idx);
+    };
+
+    // Runs service() and then keeps the poller and the lists in step with
+    // the client: write interest, data left over, or removal.
+    auto handle = [&](std::uint32_t idx, bool readable, bool writable) {
+        Client& c = *slots[idx].client;
+        const int fd = c.sock.get();
+        if (!service(c, readable, writable) || !c.sock.valid()) {
+            release(idx, fd);
+            return;
+        }
+        if (c.want_write != c.write_registered) {
+            poller.set_write(fd, token_of(idx), c.want_write);
+            c.write_registered = c.want_write;
+        }
+        if (c.more_to_read && !c.pending_listed) {
+            c.pending_listed = true;
+            pending.push_back(token_of(idx));
+        }
+    };
+
+    while (!done(stop, expect, deadline_us)) {
+        if (poller.wait(events, pending.empty() ? 50 : 0) < 0) continue;
+
+        bool listener_ready = false;
+        for (const Poller::Event& e : events) {
+            if (e.token == kListenerToken) {
+                listener_ready = true;
+                continue;
+            }
+            std::uint32_t idx = 0;
+            if (lookup(e.token, idx) != nullptr) handle(idx, e.readable, e.writable);
         }
 
-        for (std::size_t i = 0; i < clients.size();) {
-            if (!clients[i].sock.valid()) {
-                clients[i].tls.reset();
-                clients.erase(clients.begin() + static_cast<std::ptrdiff_t>(i));
+        // TLS clients that stopped at the per-round cap, or have decrypted
+        // data waiting inside OpenSSL, get another turn without an event.
+        pending_now.swap(pending);
+        pending.clear();
+        for (const std::uint64_t t : pending_now) {
+            std::uint32_t idx = 0;
+            Client* c = lookup(t, idx);
+            if (c == nullptr) continue;
+            c->pending_listed = false;
+            if (c->more_to_read) handle(idx, false, false);
+        }
+
+        // Handshake timeouts: only the expired front of the queue is touched.
+        const std::uint64_t now = now_us();
+        while (!handshakes.empty() && now - handshakes.front().first > handshake_timeout_us) {
+            std::uint32_t idx = 0;
+            Client* c = lookup(handshakes.front().second, idx);
+            handshakes.pop_front();
+            if (c == nullptr || !c->handshaking) continue;
+            const int fd = c->sock.get();
+            reject_tls(*c, "TLS handshake timed out", true);
+            release(idx, fd);
+        }
+
+        // Accept everything waiting (up to a cap), not one per round: a
+        // reconnecting fleet shouldn't take one round per device.
+        for (int a = 0; listener_ready && a < kMaxAcceptsPerRound; ++a) {
+            Socket s(::accept(sock_.get(), nullptr, nullptr));
+            if (!s.valid()) break;  // EAGAIN: nothing left (or an error; retried next round)
+            set_nosigpipe(s.get());
+            // Non-blocking for both TLS and plaintext: a reported socket may
+            // have nothing to read by the time it's read.
+            ::fcntl(s.get(), F_SETFL, ::fcntl(s.get(), F_GETFL, 0) | O_NONBLOCK);
+            auto c = std::make_unique<Client>();
+            c->decoder = std::make_unique<proto::StreamDecoder>();
+            if (use_tls) {
+                std::string err;
+                c->tls = tls::Session::server(*cfg_.tls, s.get(), &err);
+                c->handshaking = true;
+                c->accepted_us = now_us();
+                if (!c->tls.valid()) {
+                    reject_tls(*c, err, false);
+                    continue;
+                }
+            }
+            std::uint32_t idx = 0;
+            if (!free_slots.empty()) {
+                idx = free_slots.back();
+                free_slots.pop_back();
             } else {
-                ++i;
+                idx = static_cast<std::uint32_t>(slots.size());
+                slots.emplace_back();
+            }
+            if (!poller.add(s.get(), token_of(idx), false)) {
+                free_slots.push_back(idx);
+                continue;  // closes s
+            }
+            c->sock = std::move(s);
+            slots[idx].client = std::move(c);
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                ++stats_.connections;
+            }
+            if (use_tls) {
+                handshakes.emplace_back(slots[idx].client->accepted_us, token_of(idx));
+                handle(idx, true, false);  // the ClientHello may already be here
             }
         }
+    }
+
+    for (const Slot& s : slots) {
+        if (s.client && s.client->sock.valid()) poller.remove(s.client->sock.get());
     }
 }
 
