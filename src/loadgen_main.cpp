@@ -65,7 +65,10 @@ int main(int argc, char** argv) {
         else if (a == "--tls-dir") cfg.tls_dir = val();
         else if (a == "--tls-server-name") cfg.tls_server_name = val();
         else if (a == "--insecure") insecure = true;
-        else if (a == "--help" || a == "-h") {
+        else if (a == "--version") {
+            std::printf("etg-loadgen %s\n", ETG_VERSION);
+            return 0;
+        } else if (a == "--help" || a == "-h") {
             usage();
             return 0;
         } else {

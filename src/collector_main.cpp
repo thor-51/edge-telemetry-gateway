@@ -129,6 +129,7 @@ int main(int argc, char** argv) {
         else if (a == "--mqtt-client-id") mqtt.client.client_id = val();
         else if (a == "--mqtt-queue") mqtt.queue_limit = static_cast<std::size_t>(std::strtoull(val(), nullptr, 10));
         else if (a == "-h" || a == "--help") { usage(); return 0; }
+        else if (a == "--version") { std::printf("etg-collector %s\n", ETG_VERSION); return 0; }
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); usage(); return 2; }
     }
 
