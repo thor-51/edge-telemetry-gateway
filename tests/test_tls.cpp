@@ -8,6 +8,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <memory>
@@ -93,6 +94,20 @@ TEST(Tls, ContextCreationReportsWhatIsWrong) {
     EXPECT_NE(err.find("does not match"), std::string::npos) << err;
 
     EXPECT_EQ(etg::tls::Context::create(Role::Client, etg::tls::Files{}, &err), nullptr);
+    EXPECT_NE(context(Role::Client, f), nullptr);
+}
+
+TEST(Tls, RefusesAPrivateKeyOthersCanRead) {
+    // Like the UDP keys: a private key other users can read is refused.
+    TestPki pki;
+    const etg::tls::Files f = pki.device(1);
+    for (const mode_t mode : {0644, 0640, 0604, 0620}) {
+        ::chmod(f.key.c_str(), mode);
+        std::string err;
+        EXPECT_EQ(etg::tls::Context::create(Role::Client, f, &err), nullptr) << std::oct << mode;
+        EXPECT_NE(err.find("chmod 600"), std::string::npos) << err;
+    }
+    ::chmod(f.key.c_str(), 0600);
     EXPECT_NE(context(Role::Client, f), nullptr);
 }
 
