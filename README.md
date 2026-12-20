@@ -15,7 +15,11 @@ docker compose up -d --build        # builds the image, creates certificates, st
 python3 scripts/demo_check.py       # checks it end to end (about a minute after starting)
 ```
 
-Then open **http://localhost:3000** for the live dashboard (no login needed to view). What runs:
+Then open **http://localhost:3000** for the live dashboard (no login needed to view):
+
+![The Grafana dashboard: 6,998 readings per second from three devices, none lost, latency percentiles, and over a thousand connection attempts by the two attackers refused](docs/images/dashboard.png)
+
+What runs:
 
 - **Three devices** send readings to the collector over **mutual TLS 1.3**. Device 3 goes through the chaos proxy, a flaky network that adds 20 ms each way and cuts the connection every few seconds: it reconnects, resends what wasn't acknowledged, and **nothing is lost**.
 - **Two attackers** keep trying to get in: one without TLS, one with a certificate from a CA the collector doesn't trust. Every attempt is refused, and both back off between attempts.
@@ -292,7 +296,7 @@ The tests check the output against the text format's rules (names, labels, HELP 
 
 ## Testing
 
-There are 131 GoogleTest cases in two binaries, plus a cross-language interop script and a security smoke test that runs the real programs with TLS and with UDP authentication.
+There are 132 GoogleTest cases in two binaries, plus a cross-language interop script and a security smoke test that runs the real programs with TLS and with UDP authentication.
 
 | area | what is checked |
 |---|---|
