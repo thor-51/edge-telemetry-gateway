@@ -8,6 +8,21 @@ The TCP link can run over **mutual TLS 1.3**: every device proves who it is with
 
 It is written the way embedded code is: fixed-size buffers, no heap allocation on the hot path (a test checks this), RAII ownership of every resource, and explicit byte-level serialization. It builds and passes its tests on x86-64 and on aarch64 under QEMU.
 
+## Try it: the whole system in Docker
+
+```bash
+docker compose up -d --build        # builds the image, creates certificates, starts 11 containers
+python3 scripts/demo_check.py       # checks it end to end (about a minute after starting)
+```
+
+Then open **http://localhost:3000** for the live dashboard (no login needed to view). What runs:
+
+- **Three devices** send readings to the collector over **mutual TLS 1.3**. Device 3 goes through the chaos proxy, a flaky network that adds 20 ms each way and cuts the connection every few seconds: it reconnects, resends what wasn't acknowledged, and **nothing is lost**.
+- **Two attackers** keep trying to get in: one without TLS, one with a certificate from a CA the collector doesn't trust. Every attempt is refused, and both back off between attempts.
+- The collector forwards readings to a **Mosquitto** broker and serves **Prometheus** metrics, and **Grafana** shows throughput per device, latency percentiles, live temperature and humidity, resends after reconnects, and refused connections.
+
+`scripts/demo_check.py` goes through Prometheus and Grafana's APIs. It checks that the three devices deliver with nothing lost, that device 3 reconnects, that both attackers are refused, that readings reach MQTT, and that every query on the dashboard returns data. CI runs the same demo and the same check on every pull request. Ports are published on 127.0.0.1 only. `docker compose down -v` stops everything and deletes the certificates.
+
 ## Architecture
 
 ```mermaid
@@ -30,7 +45,7 @@ flowchart LR
 
 **Reliability.** TCP alone doesn't guarantee delivery to the application: when a collector dies, data already accepted by the kernel on either side is lost. So the collector sends back cumulative **ACKs**: small frames saying "I have everything before seq N". The gateway keeps every sent frame in a **retransmit window** until it is acknowledged. The window is 64 frames (about 66 KiB) by default, settable with `--window-frames` up to 4,096. Its memory is allocated once at startup and never on the send path.
 
-- **Reconnects.** When the connection breaks, the gateway reconnects with exponential backoff and ±20% jitter (100 ms up to 5 s), then resends everything still unacknowledged, in order.
+- **Reconnects.** When the connection breaks, the gateway reconnects with exponential backoff and ±20% jitter (100 ms up to 5 s), then resends everything still unacknowledged, in order. Only an ACK resets the backoff: a send that succeeds has only reached the local socket buffer. Before this was fixed, a peer that accepted connections and then hung up (a TLS collector seeing plaintext, say) got 111 reconnects in 2 s instead of about 13; a test now holds it to the schedule.
 - **Duplicates.** The collector drops duplicates by `(device_id, session_id, seq)`.
 - **Corrupt frames.** A frame rejected by the CRC shows up as a sequence gap when the next frame arrives. The collector keeps its cumulative ACK at the gap and sends a **NACK** for that sequence number, and the gateway resends just that frame from its window. Frames after the gap are processed immediately. If more than 256 frames pile up past an unfilled gap, for example with a gateway running `--no-ack`, the collector gives up on it, so its memory stays bounded.
 - **Backpressure.** A full window pauses sending, and the pressure reaches the ring buffer and the overflow policy.
@@ -277,7 +292,7 @@ The tests check the output against the text format's rules (names, labels, HELP 
 
 ## Testing
 
-There are 129 GoogleTest cases in two binaries, plus a cross-language interop script and a security smoke test that runs the real programs with TLS and with UDP authentication.
+There are 131 GoogleTest cases in two binaries, plus a cross-language interop script and a security smoke test that runs the real programs with TLS and with UDP authentication.
 
 | area | what is checked |
 |---|---|
@@ -417,7 +432,7 @@ The gateway's JSON summary also reports `cpu_s`, `cpu_pct_of_core` and `cpu_ns_p
 ```
 include/etg/   ring_buffer.hpp  crc32.hpp  protocol.hpp  sensor.hpp  transport.hpp  gateway.hpp  collector.hpp
                retransmit_window.hpp  chaos_proxy.hpp  mqtt.hpp  mqtt_bridge.hpp  tls.hpp  udp_auth.hpp
-               metrics.hpp
+               metrics.hpp  cli.hpp
 src/           protocol.cpp  transport.cpp  gateway.cpp  collector.cpp  chaos_proxy.cpp
                mqtt.cpp  mqtt_bridge.cpp  tls.cpp  udp_auth.cpp  metrics.cpp  *_main.cpp
 collector/     collector.py               reference collector in Python
@@ -426,7 +441,10 @@ bench/         bench_ring.cpp, run_bench.py, run_window.py, run_cpu.py, results-
 cmake/         aarch64-linux-gnu.cmake    cross-compilation toolchain
 fuzz/          libFuzzer targets and seed-corpus generator
 docs/          THREAT_MODEL.md
-scripts/       interop_test.sh  make_certs.sh  make_udp_keys.sh  tls_smoke_test.sh
+scripts/       interop_test.sh  make_certs.sh  make_udp_keys.sh  tls_smoke_test.sh  demo_check.py
+Dockerfile     one image with the gateway, collector and chaos proxy
+compose.yaml   the Docker demo
+demo/          Mosquitto, Prometheus and Grafana configuration, and the dashboard
 ```
 
 ## Known limitations and next steps

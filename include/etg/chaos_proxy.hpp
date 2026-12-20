@@ -28,7 +28,7 @@ struct ChaosConfig {
     Proto proto = Proto::Tcp;
     std::string listen_host = "127.0.0.1";
     std::uint16_t listen_port = 0;  // 0 = ephemeral (tests)
-    std::string upstream_host = "127.0.0.1";
+    std::string upstream_host = "127.0.0.1";  // IPv4 address or host name
     std::uint16_t upstream_port = 0;
     std::uint32_t delay_ms = 0;        // added in each direction
     std::uint32_t reset_every_ms = 0;  // TCP: abort connections after ~this long; 0 = never

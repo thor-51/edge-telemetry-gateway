@@ -1,0 +1,10 @@
+# Scrapes the collector's /metrics. Every 2 s, so the dashboard moves; the
+# collector renders at most once a second, so this costs it nothing.
+global:
+  scrape_interval: 2s
+  evaluation_interval: 2s
+
+scrape_configs:
+  - job_name: etg-collector
+    static_configs:
+      - targets: ["collector:9200"]

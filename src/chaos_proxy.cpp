@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -58,11 +59,21 @@ void abort_socket(Socket& s) {
     s.reset();
 }
 
+// An IPv4 address, or a host name resolved to its first IPv4 address (in
+// Docker, the collector is reached by its service name).
 bool make_addr(const std::string& host, std::uint16_t port, sockaddr_in& addr) {
     addr = {};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
-    return ::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) == 1;
+    if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) == 1) return true;
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* res = nullptr;
+    if (::getaddrinfo(host.c_str(), nullptr, &hints, &res) != 0 || res == nullptr) return false;
+    addr.sin_addr = reinterpret_cast<const sockaddr_in*>(res->ai_addr)->sin_addr;
+    ::freeaddrinfo(res);
+    return true;
 }
 
 struct Chunk {
@@ -70,6 +81,14 @@ struct Chunk {
     std::vector<std::uint8_t> data;
     std::size_t off = 0;
 };
+
+// out = [src, src + n), n > 0. Written as resize + memcpy rather than
+// vector::assign, which GCC 12 at -O3 wrongly reports as possibly passing a
+// null pointer to memmove (-Wnonnull) when the vector starts out empty.
+void copy_into(std::vector<std::uint8_t>& out, const std::uint8_t* src, std::size_t n) {
+    out.resize(n);
+    std::memcpy(out.data(), src, n);
+}
 
 // One direction of a relayed TCP connection.
 struct Direction {
@@ -154,9 +173,6 @@ void ChaosProxy::run_tcp(const std::atomic<bool>& stop) {
     std::vector<std::pair<Pair*, bool>> owners;  // pfd index -> (pair, is_client)
     std::array<std::uint8_t, 64 * 1024> buf{};
     const std::uint64_t delay_us = static_cast<std::uint64_t>(cfg_.delay_ms) * 1000;
-    sockaddr_in up_addr{};
-    make_addr(cfg_.upstream_host, cfg_.upstream_port, up_addr);
-
     auto schedule_reset = [&](std::uint64_t now) -> std::uint64_t {
         if (cfg_.reset_every_ms == 0) return 0;
         const double factor = 0.5 + rng.uniform();  // +/-50% jitter
@@ -228,8 +244,11 @@ void ChaosProxy::run_tcp(const std::atomic<bool>& stop) {
         if (pfds[0].revents & POLLIN) {
             Socket client(::accept(listen_.get(), nullptr, nullptr));
             if (client.valid()) {
+                // Resolved for every connection: if the collector restarts at
+                // a new address (as a container can), new connections follow.
+                sockaddr_in up_addr{};
                 Socket upstream(::socket(AF_INET, SOCK_STREAM, 0));
-                if (upstream.valid() &&
+                if (upstream.valid() && make_addr(cfg_.upstream_host, cfg_.upstream_port, up_addr) &&
                     ::connect(upstream.get(), reinterpret_cast<sockaddr*>(&up_addr), sizeof up_addr) == 0) {
                     int one = 1;
                     ::setsockopt(client.get(), IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
@@ -261,7 +280,7 @@ void ChaosProxy::run_tcp(const std::atomic<bool>& stop) {
             if (n > 0) {
                 Chunk c;
                 c.due_us = read_at + delay_us;
-                c.data.assign(buf.data(), buf.data() + n);
+                copy_into(c.data, buf.data(), static_cast<std::size_t>(n));
                 dir.queued += static_cast<std::size_t>(n);
                 dir.queue.push_back(std::move(c));
             } else if (n == 0) {
@@ -283,8 +302,7 @@ void ChaosProxy::run_udp(const std::atomic<bool>& stop) {
 
     Socket upstream(::socket(AF_INET, SOCK_DGRAM, 0));
     sockaddr_in up_addr{};
-    make_addr(cfg_.upstream_host, cfg_.upstream_port, up_addr);
-    if (!upstream.valid() ||
+    if (!upstream.valid() || !make_addr(cfg_.upstream_host, cfg_.upstream_port, up_addr) ||
         ::connect(upstream.get(), reinterpret_cast<sockaddr*>(&up_addr), sizeof up_addr) != 0) {
         return;
     }
@@ -318,7 +336,7 @@ void ChaosProxy::run_udp(const std::atomic<bool>& stop) {
             }
             Chunk c;
             c.due_us = now_us() + delay_us;
-            c.data.assign(buf.data(), buf.data() + n);
+            copy_into(c.data, buf.data(), static_cast<std::size_t>(n));
             queue.push_back(std::move(c));
         }
         if (dropped) {

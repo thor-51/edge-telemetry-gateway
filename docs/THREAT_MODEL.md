@@ -96,10 +96,21 @@ The evidence column names real tests, like `TlsRejects.ExpiredDeviceCertificate`
 | D6 | Exhaust the collector's CPU or file descriptors with handshakes, connections or datagrams | A2 | Nothing gets through, but the work is still done: there's no limit on connections and no per-source rate limit. Unknown UDP devices are rejected before any HMAC work. | ❌ | [Gap G5](#open-gaps) |
 | D7 | Drop or delay traffic | A1 | Can't be prevented. Over TCP, nothing is lost: the gateway buffers and resends after reconnecting. Over UDP, losses show up as counted sequence gaps. | ✅ (detected) | `TlsChaos.RepeatedResetsLoseNothing`, `Chaos.AcksDeliverEveryRecordExactlyOnceDespiteRepeatedResets`, `Chaos.UdpLossOnThePathShowsUpAsSequenceGaps` |
 | D8 | Tie up the metrics endpoint, or slow the collector by scraping it nonstop | A2 | The server has its own thread and drops a client that doesn't send its request within 2 s. Output is rendered at most once a second and cached, so nonstop scraping costs the collector one snapshot per second. | ✅ | `MetricsHttp.SilentClientIsDroppedAndOthersAreServed`, `MetricsHttp.ScrapingInATightLoopRendersAtMostOncePerInterval` |
+| D9 | Make a gateway reconnect as fast as it can, by accepting its connections and hanging up | A1, A2 | Only ACK progress resets the gateway's reconnect backoff; a connection lost before anything was acknowledged waits out the backoff (doubling to 5 s). | ✅ | `EndToEnd.PeerThatKeepsHangingUpGetsBackoffNotAReconnectStorm` |
 
 ### Elevation of privilege
 
 The gateway accepts no commands from the network (only ACKs and NACKs, which can only cause resends of its own frames), and the collector never executes anything derived from received data. Neither program has a configuration or control channel over the network. There is nothing to elevate to.
+
+## The Docker demo
+
+`compose.yaml` runs the whole system on one machine, with these choices made for a demo rather than a deployment:
+
+- Ports (Grafana, Prometheus, metrics) are published on `127.0.0.1` only.
+- Grafana lets anyone who can reach it view the dashboard without logging in.
+- The MQTT broker accepts anonymous plaintext connections, and is reachable only inside the compose network ([G7](#open-gaps)).
+- The CA's private key is created inside the certificates volume, next to the certificates it signs. In a deployment it would stay offline.
+- Two attacker containers (`intruder`, `rogue`) run on purpose, to show that refusals work; `scripts/demo_check.py` checks that they are refused.
 
 ## Open gaps
 

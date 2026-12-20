@@ -1,0 +1,13 @@
+# Only the sources go into the build context: no build trees, no git
+# history, and no certificates or keys from local experiments.
+.git
+build*
+certs
+keys
+*.key
+*.udpkey
+corpus
+crash-*
+.DS_Store
+__pycache__
+*.pyc

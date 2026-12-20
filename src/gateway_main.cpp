@@ -14,6 +14,7 @@
 #include <string>
 #include <thread>
 
+#include "etg/cli.hpp"
 #include "etg/clock.hpp"
 #include "etg/gateway.hpp"
 #include "etg/tls.hpp"
@@ -111,6 +112,9 @@ int main(int argc, char** argv) {
     std::string udp_key_file;
     bool insecure = false;
 
+    etg::cli::Args args(argc, argv);  // also accept --name=value
+    argc = args.argc();
+    argv = args.argv();
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto val = [&]() -> const char* {
