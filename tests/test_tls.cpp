@@ -384,8 +384,14 @@ TEST(TlsCollector, SilentConnectionsTimeOutWithoutBlockingOthers) {
     // Handshakes run inside the collector's poll loop. A client that
     // connects and says nothing must not hold up anyone else, and is
     // dropped when the handshake timeout passes.
+    //
+    // No stopwatch: the proof is the order of events. If the collector were
+    // stuck on an idle handshake, the real gateway would only get through
+    // after a timeout fired. So when its data has all arrived, no idle
+    // connection may have timed out yet. (A wall-clock limit here failed
+    // under valgrind, where the same work takes several times longer.)
     TestPki pki;
-    RunningCollector col(tls_collector_config(pki.collector(), 400));
+    RunningCollector col(tls_collector_config(pki.collector(), 3000));
     int idle[3];
     for (int& fd : idle) {
         fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -401,14 +407,14 @@ TEST(TlsCollector, SilentConnectionsTimeOutWithoutBlockingOthers) {
     cfg.max_readings = 20000;
     cfg.overflow = etg::OverflowPolicy::Block;
     auto gw = std::make_unique<etg::Gateway>(cfg);
-    const auto t0 = std::chrono::steady_clock::now();
     run_to_completion(*gw);
     ASSERT_TRUE(col.wait_records(20000));
-    const auto took = std::chrono::steady_clock::now() - t0;
-    // Delivered while the idle connections were still open.
-    EXPECT_LT(took, 400ms) << "the idle connections held up the real gateway";
+    const auto delivered = col.stats();
+    EXPECT_EQ(delivered.tls_handshake_timeouts, 0u) << "the real gateway only got through after an idle "
+                                                       "connection timed out: they held it up";
+    EXPECT_EQ(delivered.tls_handshakes, 1u);
 
-    ASSERT_TRUE(wait_until([&] { return col.stats().tls_handshake_timeouts >= 3; }, 3000ms));
+    ASSERT_TRUE(wait_until([&] { return col.stats().tls_handshake_timeouts >= 3; }, 10000ms));
     for (int fd : idle) ::close(fd);
     const auto c = col.stats();
     EXPECT_EQ(c.tls_handshake_timeouts, 3u);
