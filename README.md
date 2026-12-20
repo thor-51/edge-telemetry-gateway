@@ -67,42 +67,41 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Run a collector and a gateway in two terminals:
+**Secure by default.** Neither program starts without credentials: certificates for TCP ([mutual TLS](#security-mutual-tls)) or keys for UDP ([authenticated UDP](#security-authenticated-udp)). Make some, then run a collector and a gateway in two terminals:
 
 ```bash
-./build/etg-collector --proto tcp --port 9000
-./build/etg-gateway   --proto tcp --port 9000 --rate 10000 --duration 10 --stats-interval 1
+scripts/make_certs.sh certs 1 2      # a CA, a collector certificate, devices 1 and 2
+./build/etg-collector --port 9000 --tls-ca certs/ca.crt --tls-cert certs/collector.crt --tls-key certs/collector.key
+./build/etg-gateway   --port 9000 --device-id 1 --rate 10000 --duration 10 --stats-interval 1 \
+    --tls-ca certs/ca.crt --tls-cert certs/device-1.crt --tls-key certs/device-1.key
 ```
 
-Either one prints a one-line JSON summary on exit. Some useful variations:
+Either one prints a one-line JSON summary on exit. Without credentials both refuse to start and say what they need. For quick experiments on your own machine, `--insecure` runs them without authentication, and prints a warning that it is doing so. The variations below use it to keep the commands short:
 
 ```bash
-# Python collector (standard library only)
-python3 collector/collector.py --proto udp --port 9000
+# Plaintext, for a quick try (both ends need --insecure)
+./build/etg-collector --insecure --proto tcp --port 9000
+./build/etg-gateway   --insecure --proto tcp --port 9000 --rate 10000 --duration 10 --stats-interval 1
+
+# Python collector (standard library only, no authentication, so --insecure is required)
+python3 collector/collector.py --insecure --proto udp --port 9000
 
 # Forward everything the collector accepts to an MQTT broker, then watch it
-./build/etg-collector --proto tcp --port 9000 --mqtt-host 127.0.0.1
+./build/etg-collector --insecure --proto tcp --port 9000 --mqtt-host 127.0.0.1
 mosquitto_sub -t 'etg/#' -v
 
 # UDP with 5% of frames dropped and 5% corrupted; the collector reports both
-./build/etg-gateway --proto udp --port 9000 --rate 20000 --duration 5 --drop-rate 0.05 --corrupt-rate 0.05
+./build/etg-gateway --insecure --proto udp --port 9000 --rate 20000 --duration 5 --drop-rate 0.05 --corrupt-rate 0.05
 
 # Kill the collector mid-run and restart it: the gateway reconnects with
 # backoff and resends whatever the old collector had not acknowledged
 # (add --no-ack to see one frame lost per restart instead)
-./build/etg-gateway --proto tcp --port 9000 --rate 5000 --stats-interval 1
+./build/etg-gateway --insecure --proto tcp --port 9000 --rate 5000 --stats-interval 1
 
 # Put a misbehaving network in between: 25 ms each way, connections aborted
 # every ~500 ms. Watch reconnects climb while the collector misses nothing.
 ./build/etg-chaos-proxy --listen-port 9100 --upstream-port 9000 --delay-ms 25 --reset-every-ms 500
-./build/etg-gateway --proto tcp --port 9100 --rate 20000 --stats-interval 1
-
-# Mutual TLS: make a CA, a collector certificate and certificates for
-# devices 1 and 2, then run both ends with them
-scripts/make_certs.sh certs 1 2
-./build/etg-collector --port 9000 --tls-ca certs/ca.crt --tls-cert certs/collector.crt --tls-key certs/collector.key
-./build/etg-gateway --port 9000 --device-id 1 --rate 10000 --duration 10 \
-    --tls-ca certs/ca.crt --tls-cert certs/device-1.crt --tls-key certs/device-1.key
+./build/etg-gateway --insecure --proto tcp --port 9100 --rate 20000 --stats-interval 1
 ```
 
 ### Fuzzing
@@ -412,7 +411,7 @@ scripts/       interop_test.sh  make_certs.sh  make_udp_keys.sh  tls_smoke_test.
 - **The chaos proxy works above TCP.** It delays, aborts and drops at the application level, which is what the ACK window has to handle. It doesn't reproduce packet-level loss inside a TCP connection, which the kernel's own retransmission hides from the application anyway. Kernel-level emulation (`tc netem`) needs a kernel module and root, and wasn't available in every test environment.
 - **The MQTT bridge is plain MQTT 3.1.1 with QoS 0 and 1.** QoS 1 means at-least-once delivery to the broker, so a consumer can see a frame twice after a reconnect and should deduplicate by `(device, session, seq)`. There's no TLS or username/password yet, which a real deployment to a shared broker would need.
 - **TLS has no certificate revocation yet.** A device certificate can't be revoked on its own; cutting off one device means a new CA, or a short certificate lifetime. A CRL check is a small addition. There's also no session resumption, so every reconnect pays a full handshake (about 1.9 ms).
-- **Security gaps** are listed in the [threat model](docs/THREAT_MODEL.md#open-gaps), each with what closing it would take. The main ones: plaintext is still the default, certificates can't be revoked, UDP is authenticated but not encrypted, its replay protection across collector restarts relies on synced clocks, and there's no limit on connections or rate of datagrams.
+- **Security gaps** are listed in the [threat model](docs/THREAT_MODEL.md#open-gaps), each with what closing it would take. The main ones: certificates can't be revoked, UDP is authenticated but not encrypted, its replay protection across collector restarts relies on synced clocks, and there's no limit on connections or rate of datagrams.
 - Stretch goals: closing those gaps, TLS and authentication for MQTT, key rotation, and a window size that adapts to the measured round-trip time.
 
 ## License
