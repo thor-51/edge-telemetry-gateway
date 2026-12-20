@@ -24,6 +24,8 @@ extern "C" void on_signal(int) { g_stop.store(true); }
 void usage() {
     std::fprintf(stderr,
                  "usage: etg-collector [options]\n"
+                 "Needs credentials: --tls-* (TCP) or --udp-keys (UDP). Without them it\n"
+                 "refuses to start unless --insecure is given.\n"
                  "  --insecure        accept unauthenticated data from anyone (testing only)\n"
                  "  --proto tcp|udp   transport (default tcp)\n"
                  "  --bind ADDR       IPv4 address to bind (default 127.0.0.1)\n"
@@ -126,8 +128,20 @@ int main(int argc, char** argv) {
         }
     }
 
-    // --insecure: an explicit acknowledgement that data is accepted without
-    // authentication. Accepted (with a warning) ahead of making it required.
+    // Secure by default: without credentials, anyone could send data as any
+    // device, so that has to be asked for explicitly.
+    const bool has_credentials = cfg.tls != nullptr || !cfg.udp_keys.empty();
+    if (insecure && has_credentials) {
+        std::fprintf(stderr, "etg-collector: --insecure conflicts with --tls-* / --udp-keys\n");
+        return 2;
+    }
+    if (!has_credentials && !insecure) {
+        std::fprintf(stderr,
+                     "etg-collector: refusing to accept unauthenticated data. Give --tls-ca/--tls-cert/--tls-key\n"
+                     "  (TCP) or --udp-keys (UDP); see scripts/make_certs.sh and scripts/make_udp_keys.sh.\n"
+                     "  To accept unauthenticated data from anyone (testing only), add --insecure.\n");
+        return 2;
+    }
     if (insecure) {
         std::fprintf(stderr, "etg-collector: WARNING: --insecure: accepting unauthenticated data from anyone\n");
     }

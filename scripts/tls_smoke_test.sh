@@ -4,7 +4,8 @@
 #   2. a gateway started with another device's certificate refuses to start;
 #   3. a gateway with no certificate is refused by the collector;
 #   4. authenticated UDP: a device with its key delivers, one without is refused;
-#   5. a key file that other users can read is refused.
+#   5. a key file that other users can read is refused;
+#   6. without credentials, every program refuses to start unless --insecure.
 #
 #   scripts/tls_smoke_test.sh [BUILD_DIR]
 set -euo pipefail
@@ -85,4 +86,19 @@ if "$build/etg-gateway" --proto udp --port "$port" --device-id 1 --count 10 \
 fi
 grep -q "chmod 600" "$dir/err2.txt"
 echo "   ok: $(cat "$dir/err2.txt")"
+
+echo "6. no credentials and no --insecure"
+refuses() {
+  local status=0
+  timeout 10 "$@" > /dev/null 2> "$dir/err3.txt" || status=$?
+  if [ "$status" -ne 2 ] || ! grep -q "refusing" "$dir/err3.txt"; then
+    echo "   FAIL: '$*' exited $status instead of refusing:"; cat "$dir/err3.txt"; exit 1
+  fi
+  echo "   ok: refused: $(basename "$1") ${*:2}"
+}
+refuses "$build/etg-gateway" --proto tcp --port "$port" --count 10
+refuses "$build/etg-gateway" --proto udp --port "$port" --count 10
+refuses "$build/etg-collector" --proto tcp --port "$port" --duration 1
+refuses "$build/etg-collector" --proto udp --port "$port" --duration 1
+refuses python3 collector/collector.py --port "$port" --duration 1
 echo "security smoke test passed"

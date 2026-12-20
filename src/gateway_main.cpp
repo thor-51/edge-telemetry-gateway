@@ -27,6 +27,8 @@ extern "C" void on_signal(int) { g_stop.store(true); }
 void usage() {
     std::fprintf(stderr,
                  "usage: etg-gateway [options]\n"
+                 "Needs credentials: --tls-* (TCP) or --udp-key (UDP). Without them it\n"
+                 "refuses to start unless --insecure is given.\n"
                  "  --insecure          send without authentication or encryption (testing only)\n"
                  "  --host H            collector host (default 127.0.0.1)\n"
                  "  --port P            collector port (default 9000)\n"
@@ -203,8 +205,20 @@ int main(int argc, char** argv) {
         cfg.udp_key = it->second;
     }
 
-    // --insecure: an explicit acknowledgement that data goes out without
-    // authentication. Accepted (with a warning) ahead of making it required.
+    // Secure by default: no credentials means no start, unless the caller
+    // says, explicitly, that unauthenticated is what they want.
+    const bool has_credentials = cfg.tls != nullptr || cfg.udp_auth;
+    if (insecure && has_credentials) {
+        std::fprintf(stderr, "etg-gateway: --insecure conflicts with --tls-* / --udp-key\n");
+        return 2;
+    }
+    if (!has_credentials && !insecure) {
+        std::fprintf(stderr,
+                     "etg-gateway: refusing to send unauthenticated data. Give --tls-ca/--tls-cert/--tls-key\n"
+                     "  (TCP) or --udp-key (UDP); see scripts/make_certs.sh and scripts/make_udp_keys.sh.\n"
+                     "  To run without authentication anyway (testing only), add --insecure.\n");
+        return 2;
+    }
     if (insecure) {
         std::fprintf(stderr, "etg-gateway: WARNING: --insecure: data is sent without authentication or "
                              "encryption\n");
