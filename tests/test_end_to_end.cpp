@@ -278,7 +278,9 @@ TEST(EndToEnd, TcpWithAcksLosesNothingWhenCollectorRestartsMidStream) {
 // level.
 class SilentServer {
 public:
-    SilentServer() : listen_(::socket(AF_INET, SOCK_STREAM, 0)) {
+    // hang_up: close every connection as soon as it's accepted, like a peer
+    // that refuses the gateway (a TLS collector seeing plaintext, say).
+    explicit SilentServer(bool hang_up = false) : listen_(::socket(AF_INET, SOCK_STREAM, 0)), hang_up_(hang_up) {
         int one = 1;
         ::setsockopt(listen_.get(), SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
         sockaddr_in addr{};
@@ -313,8 +315,8 @@ private:
             if (pfds[0].revents & POLLIN) {
                 etg::Socket s(::accept(listen_.get(), nullptr, nullptr));
                 if (s.valid()) {
-                    clients.push_back(std::move(s));
                     ++accepted_;
+                    if (!hang_up_) clients.push_back(std::move(s));  // else closed right here
                 }
             }
             for (std::size_t i = 1; i < pfds.size(); ++i) {
@@ -326,11 +328,29 @@ private:
     }
 
     etg::Socket listen_;
+    bool hang_up_ = false;
     std::uint16_t port_ = 0;
     std::atomic<bool> stop_{false};
     std::atomic<int> accepted_{0};
     std::thread thread_;
 };
+
+TEST(EndToEnd, PeerThatKeepsHangingUpGetsBackoffNotAReconnectStorm) {
+    // A peer that accepts and immediately closes never acknowledges
+    // anything, so the gateway must back off (20, 40, 80, 160 ms, then
+    // 200 ms here: about 13 attempts in 2 s), not reconnect as fast as it
+    // can. Sends succeeding into the local socket buffer prove nothing.
+    SilentServer peer(/*hang_up=*/true);
+    auto cfg = base_config(etg::Proto::Tcp, peer.port());
+    cfg.rate_hz = 1000;
+    auto gw = std::make_unique<etg::Gateway>(cfg);
+    gw->start();
+    std::this_thread::sleep_for(2s);
+    gw->stop(0);
+    RecordProperty("connections", std::to_string(peer.accepted()));
+    EXPECT_GE(peer.accepted(), 5) << "it should keep retrying";
+    EXPECT_LE(peer.accepted(), 25) << "reconnect storm: " << peer.accepted() << " connections in 2 s";
+}
 
 TEST(EndToEnd, NoAckModeStillWorksWithAckingCollector) {
     // --no-ack: the gateway ignores ACKs; the graceful close must still let

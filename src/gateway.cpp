@@ -300,9 +300,25 @@ void Gateway::sender_loop() {
     header.device_id = cfg_.device_id;
     header.session_id = cfg_.session_id;
 
+    // Whether the current connection has been acknowledged at all. Only ACK
+    // progress proves the other end is a working collector: a send that
+    // "succeeds" has merely reached the local socket buffer.
+    bool acked_since_connect = false;
+
     while (!hard_stop_.load(std::memory_order_acquire)) {
         if (ack_mode && transport.connected()) {
-            poll_acks(transport, last_ack_progress_us);
+            const std::uint64_t acks_before = acks_received_.load(std::memory_order_relaxed);
+            const bool still_open = poll_acks(transport, last_ack_progress_us);
+            if (acks_received_.load(std::memory_order_relaxed) != acks_before) {
+                acked_since_connect = true;
+                backoff.reset();
+            }
+            if (!still_open && !acked_since_connect) {
+                // Closed before acknowledging anything (a peer that refuses
+                // us): back off, or this becomes a reconnect storm. A link
+                // that was working and dropped is retried at once.
+                if (!sleep_unless_stopped(backoff.next_delay_ms())) break;
+            }
             // Frames outstanding but no ACK progress for too long: the link
             // or the collector is stuck. Reconnect, which resends the window.
             if (transport.connected() && !window_.empty() && now_us() - last_ack_progress_us > ack_timeout_us) {
@@ -427,6 +443,7 @@ void Gateway::sender_loop() {
             bump(connects_);
             if (ever_connected) bump(reconnects_);
             ever_connected = true;
+            acked_since_connect = false;
             if (ack_mode) {
                 ack_decoder_ = proto::StreamDecoder{};  // fresh stream, fresh decoder
                 last_ack_progress_us = now_us();
@@ -462,7 +479,7 @@ void Gateway::sender_loop() {
                 }
                 bump(bytes_sent_, slot.len);
                 last_send_us = now_us();
-                backoff.reset();
+                // No backoff.reset() here: in ACK mode only ACKs prove the link.
             } else {
                 bump(send_errors_);
                 if (!sleep_unless_stopped(backoff.next_delay_ms())) break;
