@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 360" width="1000" height="360" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>Edge Telemetry Gateway: devices send authenticated frames to a collector, which forwards to MQTT and serves Prometheus metrics</title>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#57606a"/>
+    </marker>
+    <marker id="arrow-sec" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8250df"/>
+    </marker>
+  </defs>
+
+  <!-- White card, so the diagram reads the same on light and dark pages -->
+  <rect x="1" y="1" width="998" height="358" rx="14" fill="#ffffff" stroke="#d0d7de"/>
+
+  <!-- Column labels -->
+  <g font-size="12" font-weight="600" fill="#57606a" letter-spacing="1">
+    <text x="30" y="34">EDGE DEVICES</text>
+    <text x="385" y="34">NETWORK</text>
+    <text x="575" y="34">CLOUD SIDE</text>
+    <text x="830" y="34">OUTPUTS</text>
+  </g>
+
+  <!-- Gateway, drawn as a stack: one per device -->
+  <rect x="42" y="66" width="290" height="190" rx="10" fill="#ddf4ff" stroke="#0969da" opacity="0.45"/>
+  <rect x="36" y="60" width="290" height="190" rx="10" fill="#ddf4ff" stroke="#0969da" opacity="0.7"/>
+  <rect x="30" y="54" width="290" height="190" rx="10" fill="#ddf4ff" stroke="#0969da"/>
+  <text x="46" y="80" font-size="15" font-weight="700" fill="#0a3069">etg-gateway</text>
+  <text x="152" y="80" font-size="12" fill="#0a3069">one per device</text>
+  <g font-size="12" fill="#0a3069" text-anchor="middle">
+    <rect x="44" y="94" width="76" height="40" rx="6" fill="#ffffff" stroke="#0969da"/>
+    <text x="82" y="112">sensors</text><text x="82" y="126" font-size="10" fill="#57606a">producer</text>
+    <rect x="136" y="94" width="84" height="40" rx="6" fill="#ffffff" stroke="#0969da"/>
+    <text x="178" y="112">ring buffer</text><text x="178" y="126" font-size="10" fill="#57606a">lock-free SPSC</text>
+    <rect x="236" y="94" width="72" height="40" rx="6" fill="#ffffff" stroke="#0969da"/>
+    <text x="272" y="112">sender</text><text x="272" y="126" font-size="10" fill="#57606a">frames, CRC</text>
+  </g>
+  <line x1="120" y1="114" x2="134" y2="114" stroke="#0969da" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="220" y1="114" x2="234" y2="114" stroke="#0969da" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <g font-size="12" fill="#24292f">
+    <text x="46" y="160">• no heap allocation in steady state</text>
+    <text x="46" y="180">• retransmit window: resend until ACKed</text>
+    <text x="46" y="200">• reconnect with backoff and jitter</text>
+    <text x="46" y="220">• drop or block when the link is down</text>
+  </g>
+
+  <!-- Load generator -->
+  <rect x="30" y="278" width="290" height="56" rx="10" fill="#f6f8fa" stroke="#57606a" stroke-dasharray="5 4"/>
+  <text x="46" y="301" font-size="14" font-weight="700" fill="#24292f">etg-loadgen</text>
+  <text x="46" y="320" font-size="12" fill="#57606a">thousands of simulated devices, for scaling tests</text>
+  <line x1="320" y1="306" x2="560" y2="306" stroke="#57606a" stroke-width="1.2" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+
+  <!-- TCP + mutual TLS -->
+  <line x1="332" y1="106" x2="560" y2="106" stroke="#8250df" stroke-width="2.5" marker-end="url(#arrow-sec)"/>
+  <line x1="560" y1="122" x2="332" y2="122" stroke="#8250df" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow-sec)"/>
+  <text x="446" y="96" font-size="13" font-weight="700" fill="#8250df" text-anchor="middle">TCP · mutual TLS 1.3</text>
+  <text x="446" y="140" font-size="11" fill="#57606a" text-anchor="middle">← cumulative ACK, NACK for a missing frame</text>
+
+  <!-- UDP + HMAC -->
+  <line x1="332" y1="196" x2="560" y2="196" stroke="#8250df" stroke-width="2.5" marker-end="url(#arrow-sec)"/>
+  <text x="446" y="186" font-size="13" font-weight="700" fill="#8250df" text-anchor="middle">UDP · HMAC-SHA256 tag</text>
+  <text x="446" y="214" font-size="11" fill="#57606a" text-anchor="middle">per-device key, replay window</text>
+
+  <!-- Chaos proxy: can sit on either link -->
+  <rect x="352" y="236" width="190" height="50" rx="10" fill="#fff8c5" stroke="#9a6700" stroke-dasharray="5 4"/>
+  <text x="447" y="257" font-size="13" font-weight="700" fill="#7d4e00" text-anchor="middle">etg-chaos-proxy</text>
+  <text x="447" y="275" font-size="11" fill="#7d4e00" text-anchor="middle">optional: delays, resets, corruption</text>
+
+  <!-- Collector -->
+  <rect x="562" y="54" width="230" height="280" rx="10" fill="#dafbe1" stroke="#1a7f37"/>
+  <text x="578" y="80" font-size="15" font-weight="700" fill="#0f5323">etg-collector</text>
+  <g font-size="12" fill="#0f5323">
+    <rect x="576" y="94" width="202" height="30" rx="6" fill="#ffffff" stroke="#1a7f37"/>
+    <text x="588" y="114">epoll / kqueue event loop</text>
+    <rect x="576" y="132" width="202" height="30" rx="6" fill="#ffffff" stroke="#1a7f37"/>
+    <text x="588" y="152">TLS handshake, device identity</text>
+    <rect x="576" y="170" width="202" height="30" rx="6" fill="#ffffff" stroke="#1a7f37"/>
+    <text x="588" y="190">CRC, resync, dedupe, gaps</text>
+    <rect x="576" y="208" width="202" height="30" rx="6" fill="#ffffff" stroke="#1a7f37"/>
+    <text x="588" y="228">sessions: idle eviction, cap</text>
+  </g>
+  <g font-size="12" fill="#24292f">
+    <text x="578" y="264">5,000 devices, 100k readings/s:</text>
+    <text x="578" y="282">about 10% of one core</text>
+  </g>
+  <text x="578" y="318" font-size="11" fill="#57606a">also collector.py: same protocol, in Python</text>
+
+  <!-- Outputs -->
+  <rect x="830" y="70" width="150" height="56" rx="10" fill="#f6f8fa" stroke="#57606a"/>
+  <text x="905" y="93" font-size="13" font-weight="700" fill="#24292f" text-anchor="middle">Mosquitto</text>
+  <text x="905" y="112" font-size="11" fill="#57606a" text-anchor="middle">MQTT 3.1.1, QoS 1</text>
+  <line x1="792" y1="106" x2="828" y2="100" stroke="#57606a" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <rect x="830" y="168" width="150" height="56" rx="10" fill="#f6f8fa" stroke="#57606a"/>
+  <text x="905" y="191" font-size="13" font-weight="700" fill="#24292f" text-anchor="middle">Prometheus</text>
+  <text x="905" y="210" font-size="11" fill="#57606a" text-anchor="middle">scrapes /metrics</text>
+  <line x1="828" y1="196" x2="794" y2="196" stroke="#57606a" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <rect x="830" y="266" width="150" height="56" rx="10" fill="#f6f8fa" stroke="#57606a"/>
+  <text x="905" y="289" font-size="13" font-weight="700" fill="#24292f" text-anchor="middle">Grafana</text>
+  <text x="905" y="308" font-size="11" fill="#57606a" text-anchor="middle">live dashboard</text>
+  <line x1="905" y1="224" x2="905" y2="264" stroke="#57606a" stroke-width="1.5" marker-end="url(#arrow)"/>
+</svg>
