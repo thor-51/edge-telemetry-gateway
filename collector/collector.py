@@ -6,7 +6,7 @@ from the spec in include/etg/protocol.hpp. CI runs the C++ gateway against
 it, which checks that the protocol is what the header says it is, not just
 whatever the C++ encoder and decoder happen to agree on.
 
-    python3 collector/collector.py --proto tcp --port 9000 --expect 10000
+    python3 collector/collector.py --insecure --proto tcp --port 9000 --expect 10000
 """
 from __future__ import annotations
 
@@ -280,6 +280,8 @@ def main() -> int:
     p.add_argument("--port", type=int, default=9000)
     p.add_argument("--expect", type=int, default=0, help="exit after N records")
     p.add_argument("--duration", type=float, default=0, help="exit after S seconds")
+    p.add_argument("--insecure", action="store_true",
+                   help="accept unauthenticated data (this collector has no authentication)")
     args = p.parse_args()
 
     s = serve(args)

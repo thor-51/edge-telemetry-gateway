@@ -24,11 +24,11 @@ ROOT = Path(__file__).resolve().parent.parent
 
 def run_pair(build: Path, proto: str, port: int, gw_args: list[str], duration: float) -> tuple[dict, dict]:
     col = subprocess.Popen(
-        [str(build / "etg-collector"), "--proto", proto, "--port", str(port), "--duration", str(duration + 3)],
+        [str(build / "etg-collector"), "--insecure", "--proto", proto, "--port", str(port), "--duration", str(duration + 3)],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     time.sleep(0.3)
     gw = subprocess.run(
-        [str(build / "etg-gateway"), "--proto", proto, "--port", str(port), "--duration", str(duration),
+        [str(build / "etg-gateway"), "--insecure", "--proto", proto, "--port", str(port), "--duration", str(duration),
          "--heartbeat-ms", "0", *gw_args],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True)
     time.sleep(0.5)

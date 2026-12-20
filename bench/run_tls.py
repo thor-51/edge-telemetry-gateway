@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def run(build: Path, port: int, certs: Path | None, gw_args: list[str], duration: float) -> dict:
-    tls_col, tls_gw = [], []
+    tls_col, tls_gw = ["--insecure"], ["--insecure"]
     if certs is not None:
         tls_col = ["--tls-ca", str(certs / "ca.crt"), "--tls-cert", str(certs / "collector.crt"),
                    "--tls-key", str(certs / "collector.key")]

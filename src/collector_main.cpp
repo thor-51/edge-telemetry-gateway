@@ -24,6 +24,7 @@ extern "C" void on_signal(int) { g_stop.store(true); }
 void usage() {
     std::fprintf(stderr,
                  "usage: etg-collector [options]\n"
+                 "  --insecure        accept unauthenticated data from anyone (testing only)\n"
                  "  --proto tcp|udp   transport (default tcp)\n"
                  "  --bind ADDR       IPv4 address to bind (default 127.0.0.1)\n"
                  "  --port P          port, 0 = ephemeral (default 9000)\n"
@@ -58,6 +59,7 @@ int main(int argc, char** argv) {
     std::string mqtt_host;
     etg::tls::Files tls_files;
     std::string udp_keys_file;
+    bool insecure = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -82,6 +84,7 @@ int main(int argc, char** argv) {
             cfg.tls_handshake_timeout_ms = static_cast<std::uint32_t>(std::strtoul(val(), nullptr, 10));
         }
         else if (a == "--udp-keys") udp_keys_file = val();
+        else if (a == "--insecure") insecure = true;
         else if (a == "--udp-max-age-ms") cfg.udp_max_age_ms = std::strtoull(val(), nullptr, 10);
         else if (a == "--udp-max-skew-ms") cfg.udp_max_skew_ms = std::strtoull(val(), nullptr, 10);
         else if (a == "--mqtt-host") mqtt_host = val();
@@ -121,6 +124,12 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "etg-collector: %s\n", err.c_str());
             return 2;
         }
+    }
+
+    // --insecure: an explicit acknowledgement that data is accepted without
+    // authentication. Accepted (with a warning) ahead of making it required.
+    if (insecure) {
+        std::fprintf(stderr, "etg-collector: WARNING: --insecure: accepting unauthenticated data from anyone\n");
     }
 
     std::signal(SIGINT, on_signal);

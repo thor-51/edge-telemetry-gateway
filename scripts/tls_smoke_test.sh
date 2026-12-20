@@ -45,7 +45,7 @@ echo "3. plaintext gateway against the TLS collector"
 "$build/etg-collector" --port "$port" --duration 2 "${tls_collector[@]}" > "$dir/col2.json" 2> /dev/null &
 col=$!
 sleep 0.3
-"$build/etg-gateway" --port "$port" --count 1000 --duration 1 > /dev/null 2>&1 || true
+"$build/etg-gateway" --insecure --port "$port" --count 1000 --duration 1 > /dev/null 2>&1 || true
 wait "$col"
 python3 - "$dir/col2.json" <<'EOF'
 import json, sys
@@ -63,7 +63,8 @@ col=$!
 sleep 0.3
 "$build/etg-gateway" --proto udp --port "$port" --device-id 1 --rate 10000 --duration 1 \
   --udp-key "$k/device-1.udpkey" > "$dir/gw3.json" 2> /dev/null
-"$build/etg-gateway" --proto udp --port "$port" --device-id 1 --rate 10000 --duration 0.5 > /dev/null 2>&1
+"$build/etg-gateway" --insecure --proto udp --port "$port" --device-id 1 --rate 10000 --duration 0.5 \
+  > /dev/null 2>&1
 wait "$col"
 python3 - "$dir/col3.json" "$dir/gw3.json" <<'EOF'
 import json, sys

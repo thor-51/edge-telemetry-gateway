@@ -27,6 +27,7 @@ extern "C" void on_signal(int) { g_stop.store(true); }
 void usage() {
     std::fprintf(stderr,
                  "usage: etg-gateway [options]\n"
+                 "  --insecure          send without authentication or encryption (testing only)\n"
                  "  --host H            collector host (default 127.0.0.1)\n"
                  "  --port P            collector port (default 9000)\n"
                  "  --proto tcp|udp     transport (default tcp)\n"
@@ -106,6 +107,7 @@ int main(int argc, char** argv) {
     double stats_interval_s = 0;
     etg::tls::Files tls_files;
     std::string udp_key_file;
+    bool insecure = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -146,6 +148,7 @@ int main(int argc, char** argv) {
         else if (a == "--tls-cert") tls_files.cert = val();
         else if (a == "--tls-key") tls_files.key = val();
         else if (a == "--tls-server-name") cfg.tls_server_name = val();
+        else if (a == "--insecure") insecure = true;
         else if (a == "--udp-key") udp_key_file = val();
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); usage(); return 2; }
@@ -198,6 +201,13 @@ int main(int argc, char** argv) {
         }
         cfg.udp_auth = true;
         cfg.udp_key = it->second;
+    }
+
+    // --insecure: an explicit acknowledgement that data goes out without
+    // authentication. Accepted (with a warning) ahead of making it required.
+    if (insecure) {
+        std::fprintf(stderr, "etg-gateway: WARNING: --insecure: data is sent without authentication or "
+                             "encryption\n");
     }
 
     std::signal(SIGINT, on_signal);
