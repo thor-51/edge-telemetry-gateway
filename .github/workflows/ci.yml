@@ -36,7 +36,7 @@ jobs:
         run: ctest --test-dir build --output-on-failure -j2
       - name: Interop test (C++ gateway -> Python collector)
         run: scripts/interop_test.sh build
-      - name: TLS smoke test (certificate script + command-line flags)
+      - name: Security smoke test (TLS and UDP authentication through the real programs)
         run: scripts/tls_smoke_test.sh build
       - name: Broker tests really ran (not skipped)
         # The MQTT tests skip themselves when Mosquitto is missing; in CI a
@@ -167,7 +167,7 @@ jobs:
         run: |
           python3 fuzz/make_corpus.py corpus
           mkdir -p findings
-          for t in frame stream mqtt; do
+          for t in frame stream mqtt udp_auth; do
             ./build-fuzz/fuzz_$t corpus/$t -max_total_time=60 -artifact_prefix=findings/ 2>&1 | tail -3
           done
       - name: Upload failing inputs
@@ -194,6 +194,8 @@ jobs:
         run: python3 bench/run_bench.py --build build --duration 3 | tee -a "$GITHUB_STEP_SUMMARY"
       - name: TLS cost
         run: python3 bench/run_tls.py --build build --duration 2 --repeat 1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: UDP authentication cost
+        run: python3 bench/run_udp_auth.py --build build --duration 2 --repeat 1 | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: bench-results

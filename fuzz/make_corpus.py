@@ -4,6 +4,8 @@ so the fuzzer starts from realistic bytes instead of noise.
 
     python3 fuzz/make_corpus.py fuzz/corpus
 """
+import hashlib
+import hmac
 import os
 import struct
 import sys
@@ -34,6 +36,17 @@ def mstr(s):
     return struct.pack(">H", len(s)) + s
 
 
+# Same key and clock as fuzz/fuzz_udp_auth.cpp, so these seeds verify there
+# and the fuzzer starts from datagrams whose tag matches.
+UDP_KEY = bytes(range(32))
+UDP_NOW_MS = 1_800_000_000_000
+
+
+def sealed(frame_bytes, ts_ms=UDP_NOW_MS, key=UDP_KEY):
+    stamped = frame_bytes + struct.pack("<Q", ts_ms)
+    return stamped + hmac.new(key, b"etg-udp-v1" + stamped, hashlib.sha256).digest()[:16]
+
+
 def main(out):
     seeds = {
         "frame": {
@@ -55,6 +68,15 @@ def main(out):
             "publish_q1_dup": bytes([10]) + mqtt(3, 0x0A, mstr(b"a/b") + b"\x00\x07" + b"payload"),
             "suback_ping": bytes([1]) + mqtt(9, 0, b"\x00\x01\x01") + mqtt(13, 0, b""),
             "big_publish": bytes([63]) + mqtt(3, 2, mstr(b"t") + b"\x00\x01" + b"x" * 300),
+        },
+        "udp_auth": {
+            "signed_one": sealed(frame(0, 1)),
+            "signed_full": sealed(frame(1, 64)),
+            "signed_heartbeat": sealed(frame(2, 0, ftype=2)),
+            "signed_stale": sealed(frame(3, 1), ts_ms=UDP_NOW_MS - 3_600_000),
+            "signed_future": sealed(frame(4, 1), ts_ms=UDP_NOW_MS + 60_000),
+            "wrong_key": sealed(frame(5, 1), key=bytes(32)),
+            "unsigned": frame(6, 4),
         },
     }
     for target, files in seeds.items():

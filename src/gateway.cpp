@@ -255,12 +255,24 @@ void Gateway::sender_loop() {
     // stack, the retransmit window and ACK decoder as Gateway members.
     std::array<proto::Reading, proto::kMaxRecords> batch{};
     std::array<std::uint8_t, proto::kMaxFrameSize> frame{};
-    std::array<std::uint8_t, proto::kMaxFrameSize> wire{};  // damaged copy for fault injection
+    // Room for the UDP authentication trailer after the frame.
+    std::array<std::uint8_t, proto::kMaxFrameSize + udp_auth::kTrailerSize> wire{};  // damaged copy
+    std::array<std::uint8_t, proto::kMaxFrameSize + udp_auth::kTrailerSize> sealed{};
+    std::unique_ptr<udp_auth::Signer> signer;  // created here, before the hot loop
+    if (cfg_.udp_auth && cfg_.proto == Proto::Udp) signer = std::make_unique<udp_auth::Signer>(cfg_.udp_key);
     bool corrupt_next_send = false;
     std::size_t corrupt_pos = 0;
     std::uint8_t corrupt_mask = 0;
     // Sends a frame, applying any pending injected corruption to a copy.
     auto send_frame = [&](const std::uint8_t* bytes, std::size_t len) {
+        if (signer != nullptr) {
+            // frame | timestamp | tag, sealed just before sending so the
+            // timestamp is as fresh as it can be.
+            std::memcpy(sealed.data(), bytes, len);
+            len = signer->seal(sealed.data(), len, sealed.size(), udp_auth::wall_clock_ms());
+            if (len == 0) return SendResult::Failed;
+            bytes = sealed.data();
+        }
         if (!corrupt_next_send) return transport.send_all(bytes, len);
         corrupt_next_send = false;  // the damage happens to one transmission only
         std::memcpy(wire.data(), bytes, len);
@@ -465,7 +477,8 @@ void Gateway::sender_loop() {
                 bump(frames_sent_);
                 bump(records_sent_, frame_records);
             }
-            bump(bytes_sent_, frame_len);
+            // On the wire: with UDP authentication, the trailer too.
+            bump(bytes_sent_, frame_len + (signer != nullptr ? udp_auth::kTrailerSize : 0));
             pending = false;
             last_send_us = now_us();
             backoff.reset();

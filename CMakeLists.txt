@@ -14,7 +14,7 @@ option(ETG_BUILD_TESTS "Build unit and integration tests" ON)
 option(ETG_BUILD_BENCH "Build benchmarks" ON)
 option(ETG_WERROR "Treat warnings as errors" OFF)
 option(ETG_FUZZ "Build libFuzzer targets (requires Clang)" OFF)
-option(ETG_TLS "Mutual TLS 1.3 for the TCP link (requires OpenSSL 3)" ON)
+option(ETG_TLS "OpenSSL 3: mutual TLS for TCP and authenticated UDP frames" ON)
 set(ETG_SANITIZER "" CACHE STRING "Sanitizer: address, thread, undefined, or empty")
 
 # ---- warnings and sanitizers ------------------------------------------------
@@ -75,7 +75,8 @@ add_library(etg STATIC
   src/chaos_proxy.cpp
   src/mqtt.cpp
   src/mqtt_bridge.cpp
-  src/tls.cpp)
+  src/tls.cpp
+  src/udp_auth.cpp)
 target_include_directories(etg PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(etg PUBLIC Threads::Threads PRIVATE etg_options)
 if(ETG_TLS)
@@ -136,7 +137,7 @@ if(ETG_BUILD_TESTS)
     tests/test_mqtt_client.cpp
     tests/test_mqtt_bridge.cpp)
   if(ETG_TLS)
-    target_sources(etg_tests PRIVATE tests/test_tls.cpp)
+    target_sources(etg_tests PRIVATE tests/test_tls.cpp tests/test_udp_auth.cpp)
   endif()
   target_link_libraries(etg_tests PRIVATE etg etg_options GTest::gtest_main)
   gtest_discover_tests(etg_tests DISCOVERY_MODE PRE_TEST PROPERTIES TIMEOUT 60)
@@ -153,7 +154,11 @@ endif()
 
 # ---- fuzzing ------------------------------------------------------------------
 if(ETG_FUZZ)
-  foreach(target frame stream mqtt)
+  set(_fuzz_targets frame stream mqtt)
+  if(ETG_TLS)
+    list(APPEND _fuzz_targets udp_auth)
+  endif()
+  foreach(target ${_fuzz_targets})
     add_executable(fuzz_${target} fuzz/fuzz_${target}.cpp)
     target_link_libraries(fuzz_${target} PRIVATE etg)
     target_link_options(fuzz_${target} PRIVATE -fsanitize=fuzzer)

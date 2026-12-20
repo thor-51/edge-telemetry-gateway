@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -17,6 +18,7 @@
 
 #include "etg/protocol.hpp"
 #include "etg/transport.hpp"
+#include "etg/udp_auth.hpp"
 
 namespace etg {
 class MqttBridge;
@@ -40,6 +42,11 @@ struct CollectorConfig {
     // A connection that hasn't finished its TLS handshake by then is closed,
     // so idle or slow clients can't pile up.
     std::uint32_t tls_handshake_timeout_ms = 5000;
+    // UDP: when non-empty, every datagram must be authenticated with its
+    // device's key (see udp_auth.hpp); anything else is dropped and counted.
+    std::map<std::uint16_t, udp_auth::Key> udp_keys;
+    std::uint64_t udp_max_age_ms = 30000;   // older frames are rejected as replays
+    std::uint64_t udp_max_skew_ms = 5000;   // allowed clock difference to devices
 };
 
 struct LatencySummary {
@@ -68,6 +75,9 @@ struct CollectorStats {
     std::uint64_t tls_handshake_timeouts = 0;  // of those, timed out
     std::uint64_t identity_violations = 0;     // frames for another device; connection closed
     std::string last_tls_error;                // why the most recent rejection happened
+    std::uint64_t udp_auth_failures = 0;       // forged, damaged, or signed with the wrong key
+    std::uint64_t udp_unknown_device = 0;      // no key for the device it claims to be
+    std::uint64_t udp_stale = 0;               // outside the time window (replay or clock skew)
     std::uint64_t first_record_us = 0;
     std::uint64_t last_record_us = 0;
     LatencySummary latency;

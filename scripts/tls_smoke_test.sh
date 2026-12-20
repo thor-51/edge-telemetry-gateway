@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Mutual TLS through the real programs and the certificate script:
-#   1. a device with its own certificate delivers every record;
+# Security features through the real programs and the key scripts:
+#   1. a device with its own certificate delivers every record over TLS;
 #   2. a gateway started with another device's certificate refuses to start;
-#   3. a gateway with no certificate is refused by the collector.
+#   3. a gateway with no certificate is refused by the collector;
+#   4. authenticated UDP: a device with its key delivers, one without is refused;
+#   5. a key file that other users can read is refused.
 #
 #   scripts/tls_smoke_test.sh [BUILD_DIR]
 set -euo pipefail
@@ -51,4 +53,35 @@ c = json.loads(open(sys.argv[1]).readline())
 assert c["records"] == 0 and c["tls_handshake_failures"] >= 1, c
 print(f"   ok: refused ({c['tls_handshake_failures']} failed handshakes, 0 records)")
 EOF
-echo "TLS smoke test passed"
+
+echo "4. authenticated UDP"
+scripts/make_udp_keys.sh "$dir/keys" 1 > /dev/null
+k="$dir/keys"
+"$build/etg-collector" --proto udp --port "$port" --duration 3 --udp-keys "$k/udp-keys" \
+  > "$dir/col3.json" 2> /dev/null &
+col=$!
+sleep 0.3
+"$build/etg-gateway" --proto udp --port "$port" --device-id 1 --rate 10000 --duration 1 \
+  --udp-key "$k/device-1.udpkey" > "$dir/gw3.json" 2> /dev/null
+"$build/etg-gateway" --proto udp --port "$port" --device-id 1 --rate 10000 --duration 0.5 > /dev/null 2>&1
+wait "$col"
+python3 - "$dir/col3.json" "$dir/gw3.json" <<'EOF'
+import json, sys
+c = json.loads(open(sys.argv[1]).readline())
+g = json.loads(open(sys.argv[2]).read().strip().splitlines()[-1])
+assert c["udp_auth"] and g["udp_auth"], (c, g)
+assert c["records"] == g["records_sent"] > 0, (c["records"], g["records_sent"])
+rejected = c["udp_auth_failures"] + c["header_errors"]
+assert rejected > 0, c
+print(f"   ok: {c['records']} signed records accepted, {rejected} unsigned datagrams rejected")
+EOF
+
+echo "5. a key file other users can read"
+chmod 644 "$k/device-1.udpkey"
+if "$build/etg-gateway" --proto udp --port "$port" --device-id 1 --count 10 \
+    --udp-key "$k/device-1.udpkey" 2> "$dir/err2.txt"; then
+  echo "   FAIL: gateway accepted a world-readable key"; exit 1
+fi
+grep -q "chmod 600" "$dir/err2.txt"
+echo "   ok: $(cat "$dir/err2.txt")"
+echo "security smoke test passed"

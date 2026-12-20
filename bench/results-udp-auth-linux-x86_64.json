@@ -1,0 +1,327 @@
+{
+  "machine": "Linux-6.18.44-fc-v3140-x86_64-with-glibc2.39",
+  "repeat": 3,
+  "duration_s": 4.0,
+  "rows": [
+    {
+      "case": "10k/s",
+      "rate_hz": 10000,
+      "plain": {
+        "sent_per_s": 9999.000499750126,
+        "accepted_per_s": 9999.000499750126,
+        "accepted_fraction": 1.0,
+        "cpu_pct_of_core": 17.527954034474146,
+        "cpu_ns_per_frame": 382575.7906215921,
+        "rejected": 0,
+        "bytes_per_frame": 368.65541643984756,
+        "runs": [
+          {
+            "sent_per_s": 9999.000499750126,
+            "accepted_per_s": 9999.000499750126,
+            "accepted_fraction": 1.0,
+            "cpu_pct_of_core": 17.345402298850573,
+            "cpu_ns_per_frame": 377057.57740358496,
+            "rejected": 0,
+            "bytes_per_frame": 367.7762085822922
+          },
+          {
+            "sent_per_s": 10000.0,
+            "accepted_per_s": 10000.0,
+            "accepted_fraction": 1.0,
+            "cpu_pct_of_core": 17.88383712215838,
+            "cpu_ns_per_frame": 389706.04246053344,
+            "rejected": 0,
+            "bytes_per_frame": 368.65541643984756
+          },
+          {
+            "sent_per_s": 9998.251311516362,
+            "accepted_per_s": 9998.251311516362,
+            "accepted_fraction": 1.0,
+            "cpu_pct_of_core": 17.527954034474146,
+            "cpu_ns_per_frame": 382575.7906215921,
+            "rejected": 0,
+            "bytes_per_frame": 369.164667393675
+          }
+        ]
+      },
+      "hmac": {
+        "sent_per_s": 9997.751124437782,
+        "accepted_per_s": 9997.751124437782,
+        "accepted_fraction": 1.0,
+        "cpu_pct_of_core": 18.06995504495504,
+        "cpu_ns_per_frame": 393645.8106637649,
+        "rejected": 0,
+        "bytes_per_frame": 392.67973856209153,
+        "runs": [
+          {
+            "sent_per_s": 9997.751124437782,
+            "accepted_per_s": 9997.751124437782,
+            "accepted_fraction": 1.0,
+            "cpu_pct_of_core": 17.387006496751624,
+            "cpu_ns_per_frame": 378991.28540305,
+            "rejected": 0,
+            "bytes_per_frame": 392.67973856209153
+          },
+          {
+            "sent_per_s": 9998.251311516362,
+            "accepted_per_s": 9998.251311516362,
+            "accepted_fraction": 1.0,
+            "cpu_pct_of_core": 19.00552085935548,
+            "cpu_ns_per_frame": 415278.93013100437,
+            "rejected": 0,
+            "bytes_per_frame": 393.5458515283843
+          },
+          {
+            "sent_per_s": 9995.254745254746,
+            "accepted_per_s": 9995.254745254746,
+            "accepted_fraction": 1.0,
+            "cpu_pct_of_core": 18.06995504495504,
+            "cpu_ns_per_frame": 393645.8106637649,
+            "rejected": 0,
+            "bytes_per_frame": 392.3873775843308
+          }
+        ]
+      }
+    },
+    {
+      "case": "100k/s",
+      "rate_hz": 100000,
+      "plain": {
+        "sent_per_s": 99988.01498127342,
+        "accepted_per_s": 99988.01498127342,
+        "accepted_fraction": 1.0,
+        "cpu_pct_of_core": 35.429238451935085,
+        "cpu_ns_per_frame": 226740.33237456056,
+        "rejected": 0,
+        "bytes_per_frame": 1043.8772574716318,
+        "runs": [
+          {
+            "sent_per_s": 100000.00000000001,
+            "accepted_per_s": 100000.00000000001,
+            "accepted_fraction": 1.0,
+            "cpu_pct_of_core": 35.486213786213796,
+            "cpu_ns_per_frame": 227084.54530925365,
+            "rejected": 0,
+            "bytes_per_frame": 1043.8772574716318
+          },
+          {
+            "sent_per_s": 99981.52309612984,
+            "accepted_per_s": 99981.52309612984,
+            "accepted_fraction": 1.0,
+            "cpu_pct_of_core": 35.111011235955054,
+            "cpu_ns_per_frame": 224739.65159021894,
+            "rejected": 0,
+            "bytes_per_frame": 1043.9437430078312
+          },
+          {
+            "sent_per_s": 99988.01498127342,
+            "accepted_per_s": 99988.01498127342,
+            "accepted_fraction": 1.0,
+            "cpu_pct_of_core": 35.429238451935085,
+            "cpu_ns_per_frame": 226740.33237456056,
+            "rejected": 0,
+            "bytes_per_frame": 1043.8465963566634
+          }
+        ]
+      },
+      "hmac": {
+        "sent_per_s": 99997.00598802396,
+        "accepted_per_s": 99997.00598802396,
+        "accepted_fraction": 1.0,
+        "cpu_pct_of_core": 36.92136261542301,
+        "cpu_ns_per_frame": 236294.3619230155,
+        "rejected": 0,
+        "bytes_per_frame": 1067.8773162939297,
+        "runs": [
+          {
+            "sent_per_s": 99998.00299550673,
+            "accepted_per_s": 99998.00299550673,
+            "accepted_fraction": 1.0,
+            "cpu_pct_of_core": 36.44705441837243,
+            "cpu_ns_per_frame": 233237.85942492008,
+            "rejected": 0,
+            "bytes_per_frame": 1067.8773162939297
+          },
+          {
+            "sent_per_s": 99984.2775143499,
+            "accepted_per_s": 99984.2775143499,
+            "accepted_fraction": 1.0,
+            "cpu_pct_of_core": 36.92136261542301,
+            "cpu_ns_per_frame": 236294.3619230155,
+            "rejected": 0,
+            "bytes_per_frame": 1067.828781344833
+          },
+          {
+            "sent_per_s": 99997.00598802396,
+            "accepted_per_s": 99997.00598802396,
+            "accepted_fraction": 1.0,
+            "cpu_pct_of_core": 40.16294910179641,
+            "cpu_ns_per_frame": 257022.3535047102,
+            "rejected": 0,
+            "bytes_per_frame": 1067.887593804886
+          }
+        ]
+      }
+    },
+    {
+      "case": "1M/s",
+      "rate_hz": 1000000,
+      "plain": {
+        "sent_per_s": 999977.5449101797,
+        "accepted_per_s": 999977.5449101797,
+        "accepted_fraction": 1.0,
+        "cpu_pct_of_core": 49.07185628742514,
+        "cpu_ns_per_frame": 31406.48952478283,
+        "rejected": 0,
+        "bytes_per_frame": 1043.9982120621946,
+        "runs": [
+          {
+            "sent_per_s": 999977.5449101797,
+            "accepted_per_s": 999977.5449101797,
+            "accepted_fraction": 1.0,
+            "cpu_pct_of_core": 49.07185628742514,
+            "cpu_ns_per_frame": 31406.48952478283,
+            "rejected": 0,
+            "bytes_per_frame": 1043.993357179356
+          },
+          {
+            "sent_per_s": 999769.6531070627,
+            "accepted_per_s": 999769.6531070627,
+            "accepted_fraction": 1.0,
+            "cpu_pct_of_core": 48.56351385076116,
+            "cpu_ns_per_frame": 31087.786564422073,
+            "rejected": 0,
+            "bytes_per_frame": 1043.9992331655883
+          },
+          {
+            "sent_per_s": 1000020.2045397854,
+            "accepted_per_s": 1000020.2045397854,
+            "accepted_fraction": 1.0,
+            "cpu_pct_of_core": 49.16959341481666,
+            "cpu_ns_per_frame": 31467.849046965293,
+            "rejected": 0,
+            "bytes_per_frame": 1043.9982120621946
+          }
+        ]
+      },
+      "hmac": {
+        "sent_per_s": 999878.4930139721,
+        "accepted_per_s": 999878.4930139721,
+        "accepted_fraction": 1.0,
+        "cpu_pct_of_core": 50.07262974051896,
+        "cpu_ns_per_frame": 32050.065476380594,
+        "rejected": 0,
+        "bytes_per_frame": 1067.9976988718079,
+        "runs": [
+          {
+            "sent_per_s": 999796.4579695684,
+            "accepted_per_s": 999796.4579695684,
+            "accepted_fraction": 1.0,
+            "cpu_pct_of_core": 50.28967323522074,
+            "cpu_ns_per_frame": 32191.879031742985,
+            "rejected": 0,
+            "bytes_per_frame": 1067.9979561857317
+          },
+          {
+            "sent_per_s": 999878.4930139721,
+            "accepted_per_s": 999878.4930139721,
+            "accepted_fraction": 1.0,
+            "cpu_pct_of_core": 50.07262974051896,
+            "cpu_ns_per_frame": 32050.065476380594,
+            "rejected": 0,
+            "bytes_per_frame": 1067.9900348142708
+          },
+          {
+            "sent_per_s": 999995.7553058676,
+            "accepted_per_s": 999995.7553058676,
+            "accepted_fraction": 1.0,
+            "cpu_pct_of_core": 48.909987515605486,
+            "cpu_ns_per_frame": 31302.454536738147,
+            "rejected": 0,
+            "bytes_per_frame": 1067.9976988718079
+          }
+        ]
+      }
+    },
+    {
+      "case": "unthrottled",
+      "rate_hz": 0,
+      "plain": {
+        "sent_per_s": 8250841.61878591,
+        "accepted_per_s": 8250841.61878591,
+        "accepted_fraction": 1.0,
+        "cpu_pct_of_core": 149.50777860882573,
+        "cpu_ns_per_frame": 11723.956146037952,
+        "rejected": 0,
+        "bytes_per_frame": 1043.996434341746,
+        "runs": [
+          {
+            "sent_per_s": 8250841.61878591,
+            "accepted_per_s": 8250841.61878591,
+            "accepted_fraction": 1.0,
+            "cpu_pct_of_core": 146.33702223332497,
+            "cpu_ns_per_frame": 11350.989309527637,
+            "rejected": 0,
+            "bytes_per_frame": 1043.994760370262
+          },
+          {
+            "sent_per_s": 8019071.553228621,
+            "accepted_per_s": 8019071.553228621,
+            "accepted_fraction": 1.0,
+            "cpu_pct_of_core": 149.50777860882573,
+            "cpu_ns_per_frame": 11932.135097060722,
+            "rejected": 0,
+            "bytes_per_frame": 1043.996434341746
+          },
+          {
+            "sent_per_s": 8259180.81918082,
+            "accepted_per_s": 8259180.81918082,
+            "accepted_fraction": 1.0,
+            "cpu_pct_of_core": 151.2973026973027,
+            "cpu_ns_per_frame": 11723.956146037952,
+            "rejected": 0,
+            "bytes_per_frame": 1044.0
+          }
+        ]
+      },
+      "hmac": {
+        "sent_per_s": 6904002.994011976,
+        "accepted_per_s": 6904002.994011976,
+        "accepted_fraction": 1.0,
+        "cpu_pct_of_core": 146.6706939590614,
+        "cpu_ns_per_frame": 13470.509870132875,
+        "rejected": 0,
+        "bytes_per_frame": 1067.9957073306118,
+        "runs": [
+          {
+            "sent_per_s": 6741967.057649114,
+            "accepted_per_s": 6741967.057649114,
+            "accepted_fraction": 1.0,
+            "cpu_pct_of_core": 149.79104067881207,
+            "cpu_ns_per_frame": 14219.24224082177,
+            "rejected": 0,
+            "bytes_per_frame": 1067.9935562278347
+          },
+          {
+            "sent_per_s": 7227408.637044433,
+            "accepted_per_s": 7227408.637044433,
+            "accepted_fraction": 1.0,
+            "cpu_pct_of_core": 146.6706939590614,
+            "cpu_ns_per_frame": 12987.941846765298,
+            "rejected": 0,
+            "bytes_per_frame": 1067.999115809112
+          },
+          {
+            "sent_per_s": 6904002.994011976,
+            "accepted_per_s": 6904002.994011976,
+            "accepted_fraction": 1.0,
+            "cpu_pct_of_core": 145.31379740518963,
+            "cpu_ns_per_frame": 13470.509870132875,
+            "rejected": 0,
+            "bytes_per_frame": 1067.9957073306118
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -14,6 +14,7 @@
 #include "etg/collector.hpp"
 #include "etg/mqtt_bridge.hpp"
 #include "etg/tls.hpp"
+#include "etg/udp_auth.hpp"
 
 namespace {
 
@@ -34,6 +35,10 @@ void usage() {
                  "  --tls-key FILE    this collector's private key\n"
                  "  --tls-handshake-timeout-ms MS  drop connections that don't finish the\n"
                  "                    handshake in time (default 5000)\n"
+                 "Authenticated UDP (HMAC-SHA256; datagrams without a valid tag are dropped):\n"
+                 "  --udp-keys FILE   one \"<device id> <64 hex digits>\" line per device (chmod 600)\n"
+                 "  --udp-max-age-ms MS   reject frames older than this (default 30000)\n"
+                 "  --udp-max-skew-ms MS  allowed clock difference to devices (default 5000)\n"
                  "MQTT bridge (off unless --mqtt-host is given):\n"
                  "  --mqtt-host H         broker host\n"
                  "  --mqtt-port P         broker port (default 1883)\n"
@@ -52,6 +57,7 @@ int main(int argc, char** argv) {
     etg::MqttBridgeConfig mqtt;
     std::string mqtt_host;
     etg::tls::Files tls_files;
+    std::string udp_keys_file;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -75,6 +81,9 @@ int main(int argc, char** argv) {
         else if (a == "--tls-handshake-timeout-ms") {
             cfg.tls_handshake_timeout_ms = static_cast<std::uint32_t>(std::strtoul(val(), nullptr, 10));
         }
+        else if (a == "--udp-keys") udp_keys_file = val();
+        else if (a == "--udp-max-age-ms") cfg.udp_max_age_ms = std::strtoull(val(), nullptr, 10);
+        else if (a == "--udp-max-skew-ms") cfg.udp_max_skew_ms = std::strtoull(val(), nullptr, 10);
         else if (a == "--mqtt-host") mqtt_host = val();
         else if (a == "--mqtt-port") mqtt.client.port = static_cast<std::uint16_t>(std::atoi(val()));
         else if (a == "--mqtt-qos") mqtt.qos = static_cast<std::uint8_t>(std::atoi(val()) ? 1 : 0);
@@ -98,6 +107,22 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (!udp_keys_file.empty()) {
+        if (cfg.proto != etg::Proto::Udp) {
+            std::fprintf(stderr, "etg-collector: --udp-keys needs --proto udp (TCP uses TLS)\n");
+            return 2;
+        }
+        if (!etg::udp_auth::available()) {
+            std::fprintf(stderr, "etg-collector: this build has no OpenSSL (configure with -DETG_TLS=ON)\n");
+            return 2;
+        }
+        std::string err;
+        if (!etg::udp_auth::load_keys(udp_keys_file, cfg.udp_keys, &err)) {
+            std::fprintf(stderr, "etg-collector: %s\n", err.c_str());
+            return 2;
+        }
+    }
+
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
 
@@ -108,7 +133,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::fprintf(stderr, "etg-collector: listening %s://%s:%u%s\n", etg::to_string(cfg.proto), cfg.bind.c_str(),
-                 collector.port(), cfg.tls ? " (mutual TLS 1.3, client certificates required)" : "");
+                 collector.port(),
+                 cfg.tls ? " (mutual TLS 1.3, client certificates required)"
+                         : (!cfg.udp_keys.empty() ? " (authenticated: HMAC-SHA256 required on every datagram)" : ""));
 
     std::unique_ptr<etg::MqttBridge> bridge;
     if (!mqtt_host.empty()) {
@@ -134,7 +161,8 @@ int main(int argc, char** argv) {
         "\"records_per_s\":%.1f,\"latency_us\":{\"count\":%llu,\"mean\":%.1f,\"p50\":%llu,\"p90\":%llu,"
         "\"p99\":%llu,\"p999\":%llu,\"max\":%llu,\"over_range\":%llu},"
         "\"tls\":%s,\"tls_handshakes\":%llu,\"tls_handshake_failures\":%llu,\"tls_handshake_timeouts\":%llu,"
-        "\"identity_violations\":%llu}\n",
+        "\"identity_violations\":%llu,\"udp_auth\":%s,\"udp_auth_failures\":%llu,\"udp_unknown_device\":%llu,"
+        "\"udp_stale\":%llu}\n",
         etg::to_string(cfg.proto), static_cast<unsigned long long>(s.connections),
         static_cast<unsigned long long>(s.bytes_received), static_cast<unsigned long long>(s.frames_ok),
         static_cast<unsigned long long>(s.records), static_cast<unsigned long long>(s.heartbeats),
@@ -149,7 +177,9 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(s.latency.over_range), cfg.tls ? "true" : "false",
         static_cast<unsigned long long>(s.tls_handshakes), static_cast<unsigned long long>(s.tls_handshake_failures),
         static_cast<unsigned long long>(s.tls_handshake_timeouts),
-        static_cast<unsigned long long>(s.identity_violations));
+        static_cast<unsigned long long>(s.identity_violations), cfg.udp_keys.empty() ? "false" : "true",
+        static_cast<unsigned long long>(s.udp_auth_failures), static_cast<unsigned long long>(s.udp_unknown_device),
+        static_cast<unsigned long long>(s.udp_stale));
     if (!s.last_tls_error.empty()) std::fprintf(stderr, "etg-collector: last TLS rejection: %s\n", s.last_tls_error.c_str());
     if (bridge) {
         const etg::MqttBridgeStats m = bridge->stats();

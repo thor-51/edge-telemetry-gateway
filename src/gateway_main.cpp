@@ -7,6 +7,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdio>
+#include <map>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -16,6 +17,7 @@
 #include "etg/clock.hpp"
 #include "etg/gateway.hpp"
 #include "etg/tls.hpp"
+#include "etg/udp_auth.hpp"
 
 namespace {
 
@@ -50,7 +52,10 @@ void usage() {
                  "  --tls-cert FILE     this device's certificate (CN etg-device-<device id>)\n"
                  "  --tls-key FILE      this device's private key\n"
                  "  --tls-server-name S name or IP the collector's certificate must match\n"
-                 "                      (default: --host)\n");
+                 "                      (default: --host)\n"
+                 "Authenticated UDP (HMAC-SHA256):\n"
+                 "  --udp-key FILE      key file with a line for this --device-id\n"
+                 "                      (\"<device id> <64 hex digits>\", chmod 600)\n");
 }
 
 void print_stats_json(const etg::Gateway& gw, double elapsed_s) {
@@ -67,7 +72,7 @@ void print_stats_json(const etg::Gateway& gw, double elapsed_s) {
         "\"nack_resends\":%llu,\"window_frames\":%zu,\"window_kib\":%zu,"
         "\"cpu_s\":%.3f,\"cpu_pct_of_core\":%.2f,\"cpu_ns_per_record\":%.1f,"
         "\"tls\":%s,\"tls_handshakes\":%llu,\"tls_failures\":%llu,\"tls_handshake_us_mean\":%.0f,"
-        "\"tls_handshake_us_max\":%llu}\n",
+        "\"tls_handshake_us_max\":%llu,\"udp_auth\":%s}\n",
         etg::to_string(gw.config().proto), elapsed_s, static_cast<unsigned long long>(s.produced),
         static_cast<unsigned long long>(s.dropped_overflow), static_cast<unsigned long long>(s.frames_sent),
         static_cast<unsigned long long>(s.records_sent), static_cast<unsigned long long>(s.bytes_sent),
@@ -89,7 +94,7 @@ void print_stats_json(const etg::Gateway& gw, double elapsed_s) {
         static_cast<unsigned long long>(s.tls_failures),
         s.tls_handshakes ? static_cast<double>(s.tls_handshake_us_total) / static_cast<double>(s.tls_handshakes)
                          : 0.0,
-        static_cast<unsigned long long>(s.tls_handshake_us_max));
+        static_cast<unsigned long long>(s.tls_handshake_us_max), gw.config().udp_auth ? "true" : "false");
     std::fflush(stdout);
 }
 
@@ -100,6 +105,7 @@ int main(int argc, char** argv) {
     double duration_s = 0;
     double stats_interval_s = 0;
     etg::tls::Files tls_files;
+    std::string udp_key_file;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -140,6 +146,7 @@ int main(int argc, char** argv) {
         else if (a == "--tls-cert") tls_files.cert = val();
         else if (a == "--tls-key") tls_files.key = val();
         else if (a == "--tls-server-name") cfg.tls_server_name = val();
+        else if (a == "--udp-key") udp_key_file = val();
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); usage(); return 2; }
     }
@@ -169,6 +176,30 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (!udp_key_file.empty()) {
+        if (cfg.proto != etg::Proto::Udp) {
+            std::fprintf(stderr, "etg-gateway: --udp-key needs --proto udp (TCP uses TLS)\n");
+            return 2;
+        }
+        if (!etg::udp_auth::available()) {
+            std::fprintf(stderr, "etg-gateway: this build has no OpenSSL (configure with -DETG_TLS=ON)\n");
+            return 2;
+        }
+        std::map<std::uint16_t, etg::udp_auth::Key> keys;
+        std::string err;
+        if (!etg::udp_auth::load_keys(udp_key_file, keys, &err)) {
+            std::fprintf(stderr, "etg-gateway: %s\n", err.c_str());
+            return 2;
+        }
+        const auto it = keys.find(cfg.device_id);
+        if (it == keys.end()) {
+            std::fprintf(stderr, "etg-gateway: %s has no key for device %u\n", udp_key_file.c_str(), cfg.device_id);
+            return 2;
+        }
+        cfg.udp_auth = true;
+        cfg.udp_key = it->second;
+    }
+
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
 
@@ -176,7 +207,7 @@ int main(int argc, char** argv) {
     // heap once at startup rather than on main's stack.
     auto gw = std::make_unique<etg::Gateway>(cfg);
     std::fprintf(stderr, "etg-gateway: device=%u session=%u %s%s://%s:%u rate=%u/s window=%zu frames (%zu KiB)\n",
-                 gw->config().device_id, gw->config().session_id, etg::to_string(cfg.proto), cfg.tls ? "+tls" : "",
+                 gw->config().device_id, gw->config().session_id, etg::to_string(cfg.proto), cfg.tls ? "+tls" : (cfg.udp_auth ? "+hmac" : ""),
                  cfg.host.c_str(), cfg.port, cfg.rate_hz, gw->config().window_frames,
                  gw->config().window_frames * etg::RetransmitWindow::bytes_per_frame() / 1024);
 
