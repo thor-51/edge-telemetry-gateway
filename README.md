@@ -4,7 +4,7 @@
 
 A small C++17 daemon for an edge device. It samples simulated sensors, buffers readings in a lock-free ring buffer, packs them into a compact binary protocol with sequence numbers and a CRC-32, and ships them over TCP or UDP to a cloud-side collector. The collector exists in C++ and in Python.
 
-The TCP link can run over **mutual TLS 1.3**: every device proves who it is with its own certificate, and the collector only accepts data a device sends as itself ([details](#security-mutual-tls)).
+The TCP link can run over **mutual TLS 1.3**: every device proves who it is with its own certificate, and the collector only accepts data a device sends as itself ([details](#security-mutual-tls)). On UDP, every datagram can carry an **HMAC-SHA256 tag** with a key per device, and recorded datagrams can't be replayed ([details](#security-authenticated-udp)).
 
 It is written the way embedded code is: fixed-size buffers, no heap allocation on the hot path (a test checks this), RAII ownership of every resource, and explicit byte-level serialization. It builds and passes its tests on x86-64 and on aarch64 under QEMU.
 
@@ -113,7 +113,7 @@ Needs Clang with libFuzzer (Linux: `apt-get install clang libclang-rt-18-dev`; A
 CXX=clang++ cmake -S . -B build-fuzz -DETG_FUZZ=ON -DETG_BUILD_TESTS=OFF
 cmake --build build-fuzz
 python3 fuzz/make_corpus.py corpus
-./build-fuzz/fuzz_mqtt corpus/mqtt -max_total_time=300    # also fuzz_frame, fuzz_stream
+./build-fuzz/fuzz_mqtt corpus/mqtt -max_total_time=300    # also fuzz_frame, fuzz_stream, fuzz_udp_auth
 ```
 
 ### Sanitizers, valgrind, ARM
@@ -181,6 +181,59 @@ The four checks that matter most (client certificate required, device identity, 
 
 **Heap allocations: what the test found.** The no-allocation test was extended to TLS, counting OpenSSL's allocations through its allocator hooks (`CRYPTO_set_mem_functions`) as well as `operator new`. The result: **0 `operator new` calls** in the gateway and collector, but OpenSSL itself makes exactly **4.00 allocations per TLS record**, all 40 bytes. They come from the `WPACKET` helpers in `crypto/packet.c` (OpenSSL 3.0.13), two when the record is written and two when it is read, each freed straight away. Turning off buffer release (`SSL_MODE_RELEASE_BUFFERS`) changes nothing, so they're built into how OpenSSL 3.0 assembles records. So the claim is now precise: **plaintext has zero allocations in steady state; with TLS our code still has none, and OpenSSL has a small, fixed number per record.** The test pins that down (at most 8 per record, at most 64 bytes each), so growth in either would fail it. Removing them entirely would mean giving OpenSSL a fixed-pool allocator, which is a possible next step.
 
+## Security: authenticated UDP
+
+TLS needs a connection, so it can't protect UDP. Without something else, anyone who can reach the collector's UDP port can send frames as any device, change a frame on its way, or record real frames and send them again later. With `--udp-key` on the gateway and `--udp-keys` on the collector, every datagram carries a 24-byte trailer:
+
+```
+[ frame: header | records | CRC ][ timestamp: 8 bytes ][ tag: 16 bytes ]
+tag = HMAC-SHA256(device key, "etg-udp-v1" | frame | timestamp), first 16 bytes
+```
+
+- **One key per device.** The collector looks up the key by the frame's `device_id`. Because the device id is covered by the tag, a device can only send as itself: a frame claiming another device's id fails verification, the same guarantee as certificates give on TCP.
+- **Everything is covered.** Change any bit of the header, records, CRC, timestamp or tag and the datagram is dropped. The tag is checked before anything in the datagram is trusted, and the comparison runs in constant time (`CRYPTO_memcmp`).
+- **Replays are refused.** While the collector runs, its per-session sequence tracking already drops any frame it has accepted, so a replayed frame counts as a duplicate and adds no data. A collector restart forgets that state, so the timestamp covers that case: frames older than 30 s, from before the collector started, or more than 5 s in the future are rejected (`--udp-max-age-ms`, `--udp-max-skew-ms`). This needs the devices' clocks within those 5 s of the collector's, for example through NTP.
+- **Not encrypted.** The data is still readable on the wire; it just can't be forged, changed or replayed. TCP with TLS is the option when the readings themselves are sensitive.
+- **Keys are files, treated like SSH keys.** `scripts/make_udp_keys.sh keys 1 2` writes a fleet file for the collector and one file per device. Both programs refuse a key file that other users can read.
+
+```bash
+scripts/make_udp_keys.sh keys 1 2
+./build/etg-collector --proto udp --port 9000 --udp-keys keys/udp-keys
+./build/etg-gateway   --proto udp --port 9000 --device-id 1 --udp-key keys/device-1.udpkey --rate 10000
+```
+
+**Why HMAC through OpenSSL, not something hand-made.** I measured first. OpenSSL 3.0's `EVP_MAC` makes 2 small allocations per message even with a reused, pre-keyed context. Building HMAC from SHA-256 contexts by hand allocates just as much, and the only allocation-free route is OpenSSL's deprecated low-level `SHA256_*` functions. New security code on a deprecated API is the worse trade, so it uses `EVP_MAC`, and the no-allocation test pins the cost: **0 `operator new` calls in steady state, and exactly 4.00 OpenSSL allocations per frame** (2 to sign, 2 to verify, at most 112 bytes).
+
+**What's tested.** A tag computed independently with OpenSSL's one-shot HMAC must match the trailer byte for byte, so the format can't drift. **Every one of the ~8,500 single-bit flips** of a full datagram is rejected, as is every truncation. A device signing as another, a datagram relabelled in transit, unknown devices and short unsigned frames are all refused, and the time window is checked at its exact boundaries. Through the real gateway and collector, the tests cover:
+
+| attempt | result |
+|---|---|
+| gateway with no key, or device 1 using device 2's key | 0 records accepted |
+| device the collector has no key for | 0 records, counted as unknown device |
+| recorded datagrams sent again to the same collector | every replay counted as a duplicate, records unchanged |
+| recorded datagrams sent to a restarted collector | all rejected as stale, 0 records |
+| a reading changed in transit, CRC recomputed to match | all rejected by the tag; the CRC never saw an error |
+| 5% of datagrams damaged in transit | each caught by the tag, the rest delivered |
+
+Eight protections were each removed in turn (the tag comparison, the timestamp's coverage, each of the three time rules, the label, the key-file permission check, and verification in the collector) to confirm that a test then fails.
+
+Two of these tests were flaky at first, and both turned out to be wrong expectations in the tests, not bugs. A plaintext frame with a single record is 36 bytes, shorter than any signed datagram (40 bytes), so it's rejected as *malformed* before a tag is even looked for. That only happens when the flush timer sends a tiny frame, which a slow collector under ASan makes likelier. And when the very last frame is the damaged one, no later frame reveals its sequence gap. The tests now allow for both, with the reasons written next to them.
+
+**Fuzzing.** `fuzz_udp_auth` verifies arbitrary datagrams, starting from seeds that `fuzz/make_corpus.py` signs with the same key and clock, so the fuzzer explores what happens after a tag matches. It also seals arbitrary bytes, then damages or truncates them, and requires that they never verify. Its first finding was a bug in the harness itself: cutting off a *whole* trailer can leave a valid datagram if the input was already one, which is correct behaviour. After that fix: **51 million inputs in 5 minutes, no failures.**
+
+**What it costs.** Measured with `python3 bench/run_udp_auth.py`, median of 3 runs of 4 s each ([raw numbers](bench/results-udp-auth-linux-x86_64.json)):
+
+| rate (records/s) | gateway CPU (% of a core), plain / HMAC | accepted | rejected |
+|---|---|---|---|
+| 10,000 | 17.5 / 18.1 | 100% | 0 |
+| 100,000 | 35.4 / 36.9 | 100% | 0 |
+| 1,000,000 | 49.1 / 50.1 | 100% | 0 |
+| unthrottled | 8.25M / **6.90M** records/s | 100% | 0 |
+
+- **At fixed rates, authentication costs 1–1.5 points of a core.**
+- **Unthrottled, it costs 16–22% of throughput** (two separate sweeps on the VM). The gateway's sender thread is the bottleneck there, and signing adds about 2 µs per frame, around 30 ns per record.
+- **Each datagram is 24 bytes larger**: 1,068 instead of 1,044 bytes for a full frame, 2.3%.
+
 ## MQTT bridge
 
 The collector can forward every data frame it accepts to an MQTT broker (MQTT 3.1.1), so dashboards and IoT tools such as Node-RED, Home Assistant or a cloud IoT hub can consume the data without knowing this project's wire protocol. It's off unless `--mqtt-host` is given.
@@ -199,7 +252,7 @@ Tested against a real Mosquitto broker (see Testing). It's also checked with the
 
 ## Testing
 
-There are 105 GoogleTest cases in two binaries, plus a cross-language interop script and a TLS smoke test of the real programs.
+There are 119 GoogleTest cases in two binaries, plus a cross-language interop script and a security smoke test that runs the real programs with TLS and with UDP authentication.
 
 | area | what is checked |
 |---|---|
@@ -214,7 +267,8 @@ There are 105 GoogleTest cases in two binaries, plus a cross-language interop sc
 | Chaos | Gateway and collector with `etg-chaos-proxy` between them. With no faults, the proxy is transparent. **Connections aborted every ~200 ms at 50k records/s: with ACKs, 100,000 of 100,000 records arrive exactly once** (9 resets, 9 frames resent). Without ACKs, the same run loses 576 records, one frame in flight per reset. UDP datagrams dropped on the path show up as collector sequence gaps one for one. **Resets and 3% corruption together: 100,000 of 100,000 records exactly once** (9 resets, 51 frames resent by NACK, 18 by the window). With 25 ms each way, throughput stays under one window per round trip. |
 | Interop | `scripts/interop_test.sh` runs the C++ gateway against the Python collector, which was written separately from the spec, including its ACKs and NACKs. Over TCP with 5% corruption, **every record must arrive** (for example, 23 frames corrupted, 23 NACKed by Python and resent by C++, 20,000 of 20,000). Over UDP, the CRC must catch every corrupted frame. |
 | MQTT | **Codec:** exact bytes against the MQTT 3.1.1 spec, including every remaining-length boundary in the spec's table. **Client, against a real Mosquitto:** 200 QoS 0 messages arrive in order, and 50 QoS 1 publishes are each PUBACKed. For keepalive, of two idle clients the broker drops the silent one and keeps the pinging one; removing the ping makes this test fail. **Bridge:** 20,000 of 20,000 records reach a subscriber. With the broker dead, the collector still gets every record at full speed while the bridge queues up to its limit and counts the rest. With the broker starting late, everything queued is delivered. With the broker killed and restarted mid-stream, every message is PUBACKed (8 in-flight messages resent). These tests skip themselves when Mosquitto isn't installed, and CI fails if they skip. |
-| Fuzzing | libFuzzer with ASan and UBSan on the three parsers that read untrusted network bytes, checking invariants as well as crashes. Any frame the decoder accepts must survive re-encoding unchanged. The stream decoder's byte accounting must be exact (delivered + skipped + buffered = fed). Every PUBLISH the MQTT reader parses must re-encode identically. **5 minutes per target: 174M, 11M and 4.4M inputs, no failures**, after one real finding: the MQTT reader accepted packets that MQTT 3.1.1 forbids (reserved types, invalid fixed-header flags), and it now rejects them. CI fuzzes each target for 60 s on every PR. |
+| Authenticated UDP | The tag format checked against an independent HMAC computation, every single-bit flip and truncation rejected, devices limited to their own key, the time window at its boundaries, key-file parsing and permissions, and, through the real programs, replays, altered recordings, wrong keys and damage in transit ([details](#security-authenticated-udp)). |
+| Fuzzing | libFuzzer with ASan and UBSan on the three parsers that read untrusted network bytes and on UDP authentication, checking invariants as well as crashes. Any frame the decoder accepts must survive re-encoding unchanged. The stream decoder's byte accounting must be exact (delivered + skipped + buffered = fed). Every PUBLISH the MQTT reader parses must re-encode identically. **5 minutes per target: 174M, 11M and 4.4M inputs, no failures**, after one real finding: the MQTT reader accepted packets that MQTT 3.1.1 forbids (reserved types, invalid fixed-header flags), and it now rejects them. `fuzz_udp_auth`: 51M inputs in 5 minutes, no failures. CI fuzzes each target for 60 s on every PR. |
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on every pull request and on `main`: gcc and clang with `-Werror`, ASan+UBSan and TSan (3 runs each to catch flaky races), valgrind memcheck, the aarch64 cross-build with tests under QEMU, the full suite with and without TSan **natively on ARM64 Linux** (GitHub's `ubuntu-24.04-arm` runners), and the interop test. It also runs the benchmark and posts the results to the job summary. Branch protection requires all of these, except the benchmark, to pass before anything merges into `main`.
 
@@ -336,15 +390,15 @@ The gateway's JSON summary also reports `cpu_s`, `cpu_pct_of_core` and `cpu_ns_p
 
 ```
 include/etg/   ring_buffer.hpp  crc32.hpp  protocol.hpp  sensor.hpp  transport.hpp  gateway.hpp  collector.hpp
-               retransmit_window.hpp  chaos_proxy.hpp  mqtt.hpp  mqtt_bridge.hpp  tls.hpp
+               retransmit_window.hpp  chaos_proxy.hpp  mqtt.hpp  mqtt_bridge.hpp  tls.hpp  udp_auth.hpp
 src/           protocol.cpp  transport.cpp  gateway.cpp  collector.cpp  chaos_proxy.cpp
-               mqtt.cpp  mqtt_bridge.cpp  tls.cpp  *_main.cpp
+               mqtt.cpp  mqtt_bridge.cpp  tls.cpp  udp_auth.cpp  *_main.cpp
 collector/     collector.py               reference collector in Python
 tests/         GoogleTest suites (unit, end-to-end, no-allocation)
 bench/         bench_ring.cpp, run_bench.py, run_window.py, run_cpu.py, results-*.json
 cmake/         aarch64-linux-gnu.cmake    cross-compilation toolchain
 fuzz/          libFuzzer targets and seed-corpus generator
-scripts/       interop_test.sh  make_certs.sh  tls_smoke_test.sh
+scripts/       interop_test.sh  make_certs.sh  make_udp_keys.sh  tls_smoke_test.sh
 ```
 
 ## Known limitations and next steps
@@ -356,8 +410,9 @@ scripts/       interop_test.sh  make_certs.sh  tls_smoke_test.sh
 - **The chaos proxy works above TCP.** It delays, aborts and drops at the application level, which is what the ACK window has to handle. It doesn't reproduce packet-level loss inside a TCP connection, which the kernel's own retransmission hides from the application anyway. Kernel-level emulation (`tc netem`) needs a kernel module and root, and wasn't available in every test environment.
 - **The MQTT bridge is plain MQTT 3.1.1 with QoS 0 and 1.** QoS 1 means at-least-once delivery to the broker, so a consumer can see a frame twice after a reconnect and should deduplicate by `(device, session, seq)`. There's no TLS or username/password yet, which a real deployment to a shared broker would need.
 - **TLS has no certificate revocation yet.** A device certificate can't be revoked on its own; cutting off one device means a new CA, or a short certificate lifetime. A CRL check is a small addition. There's also no session resumption, so every reconnect pays a full handshake (about 1.9 ms).
-- **TLS covers the TCP link only.** UDP frames are still unauthenticated, the Python collector and the MQTT bridge speak plaintext, and a flood of connections can still make the collector do handshake work. Authenticating UDP frames is the next step.
-- Stretch goals: authenticated UDP frames, TLS and authentication for MQTT, and a window size that adapts to the measured round-trip time.
+- **UDP is authenticated, not encrypted**, and its replay protection across collector restarts relies on device clocks being within a few seconds of the collector's. Keys are static files: there's no rotation tooling yet.
+- **Not everything is covered yet.** The Python collector and the MQTT bridge speak plaintext. A flood of connections can still make the collector do TLS handshake work, and a flood of datagrams can still make it compute HMACs, though neither lets anything through.
+- Stretch goals: a threat model that ties these together, TLS and authentication for MQTT, key rotation, and a window size that adapts to the measured round-trip time.
 
 ## License
 
