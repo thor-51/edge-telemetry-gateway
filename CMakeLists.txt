@@ -14,6 +14,7 @@ option(ETG_BUILD_TESTS "Build unit and integration tests" ON)
 option(ETG_BUILD_BENCH "Build benchmarks" ON)
 option(ETG_WERROR "Treat warnings as errors" OFF)
 option(ETG_FUZZ "Build libFuzzer targets (requires Clang)" OFF)
+option(ETG_TLS "Mutual TLS 1.3 for the TCP link (requires OpenSSL 3)" ON)
 set(ETG_SANITIZER "" CACHE STRING "Sanitizer: address, thread, undefined, or empty")
 
 # ---- warnings and sanitizers ------------------------------------------------
@@ -48,6 +49,22 @@ if(ETG_FUZZ)
 endif()
 
 find_package(Threads REQUIRED)
+if(ETG_TLS)
+  # macOS ships LibreSSL, not OpenSSL 3; use Homebrew's openssl@3 if no
+  # OPENSSL_ROOT_DIR was given.
+  if(APPLE AND NOT OPENSSL_ROOT_DIR)
+    execute_process(COMMAND brew --prefix openssl@3 OUTPUT_VARIABLE _brew_openssl
+                    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(_brew_openssl)
+      set(OPENSSL_ROOT_DIR "${_brew_openssl}")
+    endif()
+  endif()
+  find_package(OpenSSL 3.0)
+  if(NOT OPENSSL_FOUND)
+    message(FATAL_ERROR "ETG_TLS needs OpenSSL 3 (Debian/Ubuntu: apt install libssl-dev; "
+                        "macOS: brew install openssl@3). Or configure with -DETG_TLS=OFF.")
+  endif()
+endif()
 
 # ---- library ----------------------------------------------------------------
 add_library(etg STATIC
@@ -57,9 +74,16 @@ add_library(etg STATIC
   src/collector.cpp
   src/chaos_proxy.cpp
   src/mqtt.cpp
-  src/mqtt_bridge.cpp)
+  src/mqtt_bridge.cpp
+  src/tls.cpp)
 target_include_directories(etg PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(etg PUBLIC Threads::Threads PRIVATE etg_options)
+if(ETG_TLS)
+  target_compile_definitions(etg PUBLIC ETG_HAVE_TLS=1)
+  target_link_libraries(etg PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+else()
+  target_compile_definitions(etg PUBLIC ETG_HAVE_TLS=0)
+endif()
 
 # ---- programs ---------------------------------------------------------------
 add_executable(etg-gateway src/gateway_main.cpp)

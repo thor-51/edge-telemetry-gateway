@@ -39,7 +39,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install dependencies
         run: |
-          brew install ninja mosquitto
+          brew install ninja mosquitto openssl@3
           # Homebrew puts the mosquitto broker in sbin, which isn't on PATH.
           echo "$(brew --prefix)/sbin" >> "$GITHUB_PATH"
       - name: Configure
