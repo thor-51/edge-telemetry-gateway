@@ -125,6 +125,9 @@ mosquitto_sub -t 'etg/#' -v
 # every ~500 ms. Watch reconnects climb while the collector misses nothing.
 ./build/etg-chaos-proxy --listen-port 9100 --upstream-port 9000 --delay-ms 25 --reset-every-ms 500
 ./build/etg-gateway --insecure --proto tcp --port 9100 --rate 20000 --stats-interval 1
+
+# 1000 simulated devices from one process, 20 readings/s each, for 10 s
+./build/etg-loadgen --insecure --port 9000 --devices 1000 --rate 20 --duration 10
 ```
 
 ### Fuzzing
@@ -296,7 +299,7 @@ The tests check the output against the text format's rules (names, labels, HELP 
 
 ## Testing
 
-There are 132 GoogleTest cases in two binaries, plus a cross-language interop script and a security smoke test that runs the real programs with TLS and with UDP authentication.
+There are 138 GoogleTest cases in two binaries, plus a cross-language interop script and a security smoke test that runs the real programs with TLS and with UDP authentication.
 
 | area | what is checked |
 |---|---|
@@ -431,17 +434,48 @@ On an edge device, CPU time is battery and heat. `bench/run_cpu.py` runs the gat
 
 The gateway's JSON summary also reports `cpu_s`, `cpu_pct_of_core` and `cpu_ns_per_record`. To reproduce the comparison, build the previous commit into another directory and run `python3 bench/run_cpu.py --build <that dir>`.
 
+### Scaling: many devices, one collector
+
+`etg-loadgen` simulates a fleet from one process: N devices, each with its own connection (and, with `--tls-dir`, its own certificate), session, sequence numbers and sensors, sending real frames on a schedule spread evenly across the interval. `bench/run_scale.py` runs it against a collector for 10 s per fleet size and measures the collector: how long the fleet takes to connect, its CPU while data flows, its peak memory, and reading latency. Every reading sent arrived in every run below (`lost` = 0, no missing frames). Linux x86-64 VM with 2 vCPUs, so the load generator and the collector share two cores and the 5000-device rows are at the machine's limit.
+
+```bash
+python3 bench/run_scale.py --devices 10 100 1000 2000 5000 --tls both          # 20 readings/s per device
+python3 bench/run_scale.py --devices 10 100 1000 2000 5000 --total-rate 20000  # the same total for every N
+```
+
+**First finding: a reconnecting fleet overflowed the listen queue.** The collector called `listen()` with a backlog of 16. When more devices connect at once (after a collector restart or a network outage), the kernel drops the SYNs that don't fit and each of those devices retries only after 1, 2, 4… seconds. Measured before and after, 20 readings/s per device:
+
+| devices | plaintext: time to connect | TLS: time to connect | TLS: devices not connected after 60 s |
+|---|---|---|---|
+| 1,000 | 1.02 s → **0.007 s** | 60 s → **0.68 s** | 212 → **0** |
+| 2,000 | 2.06 s → **0.016 s** | 60 s → **1.35 s** | 993 → **0** |
+| 5,000 | 3.10 s → **0.037 s** | 60 s → **3.34 s** | 2,736 → **0** |
+
+The fix is a backlog of 4096 (the kernel lowers it to its own limit: `net.core.somaxconn` on Linux, 128 by default on macOS). The collector also now accepts everything waiting in one loop round (up to 256) instead of one connection per round; measured separately, that part is minor (2000 TLS devices: 1.82 s → 1.35 s). With TLS, the remaining connect time is handshake CPU, about 0.7 ms per device here. `Collector.ListenQueueHoldsAReconnectBurst` opens 120 connections while the collector isn't accepting: with the old backlog only 17 got through.
+
+**Second finding: the collector's cost grows with connections, not with traffic.** Same 20,000 readings/s (2,000 frames/s) in total, split across more devices ([raw numbers](bench/results-scale-fixed-rate-linux-x86_64.json)):
+
+| devices | collector CPU | CPU per frame | peak memory | p50 / p99 latency |
+|---|---|---|---|---|
+| 10 | 2.6% | 13 µs | 6.3 MB | 0.03 / 0.10 ms |
+| 100 | 5.9% | 30 µs | 6.7 MB | 0.04 / 0.17 ms |
+| 1,000 | 64.6% | 324 µs | 10.7 MB | 0.17 / 0.36 ms |
+| 2,000 | 96.3% | 483 µs | 15.2 MB | 0.40 / 0.76 ms |
+| 5,000 | 92.0% | 463 µs | 28.6 MB | 0.97 / 2.02 ms |
+
+Going from 10 to 1,000 connections makes each frame 25× more expensive, and at 2,000 connections the collector needs a whole core for traffic that 10 connections carry with 3%. The cause is the event loop: every time any socket has data, the collector rebuilds the full `poll()` list and walks every connection, so each wakeup costs O(connections). Past 2,000 the cost per frame stops rising only because the collector falls behind enough that each wakeup finds several sockets ready. Memory is fine: about 4.5 KB per plaintext connection and 47 KB per TLS connection (OpenSSL's buffers), 243 MB for 5,000 TLS devices. With 20 readings/s per device, 5,000 devices (100,000 readings/s) still arrive with a p99 of 2–3 ms ([raw numbers](bench/results-scale-linux-x86_64.json)), but at about a core of CPU. The next step is an event loop whose cost follows the number of ready sockets rather than the number of open ones (`epoll` on Linux, `kqueue` on macOS).
+
 ## Repository layout
 
 ```
 include/etg/   ring_buffer.hpp  crc32.hpp  protocol.hpp  sensor.hpp  transport.hpp  gateway.hpp  collector.hpp
                retransmit_window.hpp  chaos_proxy.hpp  mqtt.hpp  mqtt_bridge.hpp  tls.hpp  udp_auth.hpp
-               metrics.hpp  cli.hpp
+               metrics.hpp  cli.hpp  loadgen.hpp
 src/           protocol.cpp  transport.cpp  gateway.cpp  collector.cpp  chaos_proxy.cpp
-               mqtt.cpp  mqtt_bridge.cpp  tls.cpp  udp_auth.cpp  metrics.cpp  *_main.cpp
+               mqtt.cpp  mqtt_bridge.cpp  tls.cpp  udp_auth.cpp  metrics.cpp  loadgen.cpp  *_main.cpp
 collector/     collector.py               reference collector in Python
 tests/         GoogleTest suites (unit, end-to-end, no-allocation)
-bench/         bench_ring.cpp, run_bench.py, run_window.py, run_cpu.py, results-*.json
+bench/         bench_ring.cpp, run_bench.py, run_window.py, run_cpu.py, run_scale.py, results-*.json
 cmake/         aarch64-linux-gnu.cmake    cross-compilation toolchain
 fuzz/          libFuzzer targets and seed-corpus generator
 docs/          THREAT_MODEL.md
@@ -453,6 +487,7 @@ demo/          Mosquitto, Prometheus and Grafana configuration, and the dashboar
 
 ## Known limitations and next steps
 
+- **The collector's event loop costs O(connections) per wakeup.** It uses `poll()`, so with a few thousand connected devices it spends most of its CPU walking idle connections ([measured](#scaling-many-devices-one-collector)). `epoll`/`kqueue` would make that cost follow the ready sockets instead.
 - **Delivery across a collector restart is at-least-once, not exactly-once.** Frames the old collector received but hadn't acknowledged yet are resent, so the new one can see up to a window's worth of records again. Exactly-once would need the collector to persist its per-session sequence state, for example next to wherever it stores the data.
 - **A corrupted final frame waits for the ACK timeout.** Both collectors NACK a frame the CRC rejects, but a gap only shows up when a later frame arrives. If the last frame of a run is corrupted, nothing reveals it, and it's resent only after the 2 s ACK timeout.
 - **The window size isn't automatic.** `--window-frames` is set by hand for the link it will run on. Adapting it to the measured round-trip time at run time, the way TCP grows its congestion window, would remove that step, within a fixed memory ceiling.

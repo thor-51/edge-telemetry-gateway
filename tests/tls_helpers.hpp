@@ -105,6 +105,7 @@ public:
     }
 
     std::string path(const std::string& file) const { return dir_ + "/" + file; }
+    const std::string& dir() const { return dir_; }
 
 private:
     static KeyPtr new_key() {
