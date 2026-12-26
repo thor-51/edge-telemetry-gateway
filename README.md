@@ -59,6 +59,8 @@ scripts/make_certs.sh certs 1 2      # a CA, a collector certificate, devices 1 
 
 ## Documentation
 
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how to build, test, and submit changes.
+
 | | |
 |---|---|
 | [Architecture and wire protocol](docs/ARCHITECTURE.md) | Threads, the ring buffer, ACKs, NACKs and the retransmit window, and the frame format byte by byte. |
