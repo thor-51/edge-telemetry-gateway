@@ -38,7 +38,7 @@ What runs:
 
 ## Build and run
 
-Requires CMake ≥ 3.16, a C++17 compiler and OpenSSL 3 (Debian/Ubuntu: `apt install libssl-dev`; macOS: `brew install openssl@3`).
+Requires CMake ≥ 3.16 (3.20 for the `ctest` command below), a C++17 compiler and OpenSSL 3 (Debian/Ubuntu: `apt install libssl-dev`; macOS: `brew install openssl@3`).
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release

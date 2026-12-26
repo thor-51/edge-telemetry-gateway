@@ -4,15 +4,22 @@ Thanks for helping improve edge-telemetry-gateway. This guide explains how to se
 
 ## Prerequisites
 
-- CMake 3.16 or newer
+- CMake 3.20 or newer (3.16 can build the project, but `ctest --test-dir` needs 3.20)
 - A C++17 compiler, such as GCC or Clang on Linux, or Apple Clang on macOS
 - OpenSSL 3
 - Ninja (optional, but used in the examples below)
+- Mosquitto (optional; without it the MQTT tests that need a broker are skipped)
 
 On Debian or Ubuntu you can install the build tools with:
 
 ```bash
-sudo apt install build-essential cmake ninja-build libssl-dev
+sudo apt install build-essential cmake ninja-build libssl-dev mosquitto
+```
+
+On macOS, with the Xcode command line tools installed:
+
+```bash
+brew install cmake ninja openssl@3 mosquitto
 ```
 
 ## Build
