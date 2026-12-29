@@ -4,7 +4,7 @@ What the tests check, how CI runs them, and how to fuzz and run the sanitizers y
 
 ## Testing
 
-There are 165 GoogleTest cases in two binaries, plus a cross-language interop script and a security smoke test that runs the real programs with TLS and with UDP authentication.
+CTest runs 169 tests. Two binaries contain 165 GoogleTest cases. Four CLI tests check that each program prints its name and the CMake project version for `--version`. Separate scripts check cross-language interoperability and run the real programs with TLS and with UDP authentication.
 
 | area | what is checked |
 |---|---|

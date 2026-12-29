@@ -113,6 +113,13 @@ endif()
 if(ETG_BUILD_TESTS)
   enable_testing()
 
+  string(REPLACE "." "[.]" _version_regex "${PROJECT_VERSION}")
+  foreach(program etg-gateway etg-collector etg-chaos-proxy etg-loadgen)
+    add_test(NAME Version.${program} COMMAND ${program} --version)
+    set_tests_properties(Version.${program} PROPERTIES
+      PASS_REGULAR_EXPRESSION "^${program} ${_version_regex}\r?\n?$" TIMEOUT 60)
+  endforeach()
+
   # Use a system GoogleTest when there is one for this target; otherwise
   # (e.g. when cross-compiling for aarch64) build it from source.
   find_package(GTest 1.10 QUIET)
